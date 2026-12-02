@@ -149,25 +149,36 @@ the LP header: L2/L3/L4 PROVEN INERT, L6=nvars, L7=ncons (see
 - `parse_print_output` against real print files: PROVEN for all
   modules; 7 real print fixtures in `test-fixtures/`.
 - End-to-end: `solve-lp` on `test.txt` → z=21, x1=3, x2=1.5: PASS
-  (MCP-E2E9 run 46802579781, LP step 20.4 s).
-- Full MCP e2e (run 46802579781, 114 s, 11/11 checks): LP z=21.0
-  (20.4 s), IP z=20.0 (11.6 s), Transport cost 60.0 (9.8 s),
-  Game value 2.0 (10.2 s), Network MST length 6.0 (9.9 s),
-  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (10.2 s).
+  (MCP-E2E9 run 46808097517, LP step 18.3 s).
+- Full MCP e2e (run 46808097517, 62.3 s, 11/11 checks): LP z=21.0
+  (18.3 s), IP z=20.0 (8.6 s), Transport cost 60.0 (8.0 s),
+  Game value 2.0 (8.3 s), Network MST length 6.0 (8.9 s),
+  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (8.0 s).
   Speed-fixed driver: pre-fix e2e run 46788960181 took 595 s
   (LP 93.4 s, IP 90.7 s, Transport 87.8 s, Game 88.8 s,
-  Network 88.6 s, Queuing 95.6 s) — 595 s → 114 s total (~5.2x
+  Network 88.6 s, Queuing 95.6 s) — 595 s → 62.3 s total (~9.5x
   faster) after readiness polling + fast win32 probes replaced
-  fixed sleeps, and the printer setup collapsed from 6 PowerShell
-  calls into 1 script (LP 27.4 s → 20.4 s; the ~9.5 s cold printer
-  setup is now ~1.5–2 s).
+  fixed sleeps, the printer setup collapsed from 6 PowerShell
+  calls into 1 script and then moved to a background warm-up
+  thread (cold setup 7–9 s overlapped with the solve; the solve
+  itself blocks ~0 s on the printer), the dead Path A menu
+  attempt was deleted, the file-dialog path went all-win32
+  (posted Label5 click, win32 ComboBox select), and LP is now
+  elected explicitly (the menu form's option buttons are not
+  enumerable until a module is elected — traces 46805446548 +
+  46806330003). Per-step trace (run 46806682575): LP 14.1 s,
+  IP 6.1 s, Transport 6.0 s, Game 6.5 s, Network 6.5 s,
+  Queuing 5.5 s; mean Path B 1.8 s. The win32 Open-dialog fill
+  was tried and REMOVED: BM_CLICK is a no-op on the Vista
+  IFileDialog (neither IDOK nor the SplitButton closes it), so
+  the fill stays UIA (real mouse click on the SplitButton).
 - Driver probes per module, same runner: Network Shortest (Floyd)
-  distance 3.0, route 1-2-3-4 (run 46802601128); Network Max
-  Flow 14.0 (run 46802605121); AMDK Transport Rp1,631,128
-  matching the journal optimum (run 46802614740, 19.6 s; Risop
+  distance 3.0, route 1-2-3-4 (run 46808117079); Network Max
+  Flow 14.0 (run 46808121720); AMDK Transport Rp1,631,128
+  matching the journal optimum (run 46808129768, 16.3 s; Risop
   round 2 was run 46788079624, 132 s). LP generalization 8 cases
   incl. minimize z=0, SIZE3 z=6, INFEASIBLE, UNBOUNDED
-  (run 46802584245, 127 s total, 9.9–11.3 s/case).
+  (run 46808101586, 129 s total, 8.8–10.3 s/case).
 - Big-M rule (Risop rounds): M=10,000 works (max real cost 7,333);
   M=1,000,000 is KNOWN BAD — round 1 (run 46787284464) printed
   objective 0.000 with all-zero allocations and a scrambled basis,
