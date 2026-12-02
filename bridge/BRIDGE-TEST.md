@@ -1,7 +1,7 @@
 # BRIDGE-TEST — end-to-end Windows test (the one test that cannot run on the Linux VM)
 
 > Status: RUN AND PASSING on GitHub Actions Windows runners
-> (MCP-E2E9 run 46781605568, 11/11 checks; driver probes per
+> (MCP-E2E9 run 46800864798, 11/11 checks; driver probes per
 > module — see README.md "Verified on Windows"). This file is the
 > exact procedure; it also runs on the USER'S WINDOWS LAPTOP (kit
 > sent 2026-12-02; result pending).
