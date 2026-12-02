@@ -1,0 +1,5 @@
+name: "tora"
+title: "TORA"
+description: "Solve Operations Research problems with the real TORA (Hamdy Taha) through the MCP bridge: LP, integer programming, transportation, zero-sum games, network models, and queuing, computed by the genuine TORA.exe on Windows and validated independently."
+category: "Work and knowledge"
+include_in_prompt: false
