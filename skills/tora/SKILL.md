@@ -24,7 +24,7 @@ Use this skill when the user asks to solve an Operations Research problem with T
 
 ## When not to use
 
-Do not use it when the user wants a fast or headless answer. TORA needs a live, unlocked Windows desktop and takes about 1.5 to 2 minutes per solve, most of it GUI waits. For a quick check, a batch of many problems, or a machine with no Windows desktop, use a plain solver such as HiGHS or scipy and say so. Do not use it for CPM/PERT, Matrix Inverse, or Simultaneous Equations: their type codes are mapped but no writer or driver path exists for them yet.
+Do not use it when the user wants a fast or headless answer. TORA needs a live, unlocked Windows desktop and takes about 13 to 27 seconds per solve, most of it GUI waits. For a quick check, a batch of many problems, or a machine with no Windows desktop, use a plain solver such as HiGHS or scipy and say so. Do not use it for CPM/PERT, Matrix Inverse, or Simultaneous Equations: their type codes are mapped but no writer or driver path exists for them yet.
 
 ## Setup
 
@@ -50,7 +50,7 @@ The server is `bridge/tora_mcp_server.py` (stdio, MCP 2.x). It never computes a 
 - `list_modules()` returns the six modules with their driver status and notes.
 - `tora_status()` returns platform, `tora_path`, `tora_found`, `pywinauto_installed`, `workdir`, and `driver`.
 
-Proven end to end on Windows: MCP run 46781605568, all 11 checks passed in 507.7 seconds against the 9-tool server, and the local suite passes 87 tests. Details are in `bridge/TEST-EVIDENCE.md`.
+Proven end to end on Windows: MCP run 46796880055, all 11 checks passed in 154 seconds against the 9-tool server, and the local suite passes 87 tests. Details are in `bridge/TEST-EVIDENCE.md`.
 
 ## The CLI
 
@@ -161,7 +161,7 @@ Confirmed by two runs on 2026-12-02, on the same AMDK transportation problem (3 
 ## Limits
 
 - Windows only. No headless mode: TORA needs a live Windows desktop, and on a laptop the window visibly opens and clicks. The machine must stay awake and unlocked while the agent works.
-- About 1.5 to 2 minutes per solve on a GitHub Actions runner. The math is instant; the time is GUI waits and fixed sleeps. There is no Bash or CLI path inside TORA itself; the bridge is the only path.
+- About 13 to 27 seconds per solve on a GitHub Actions runner (LP slowest at 26.8 s, Network fastest at 13.1 s). The math is instant; the time is GUI waits. There is no Bash or CLI path inside TORA itself; the bridge is the only path.
 - Network Shortest is Floyd only. Clicking `Shortest routes` goes straight to Floyd's output summary. Dijkstra has no reachable click path in the GUI.
 - Network Max Flow is N1 to Nn only. TORA offers no source or sink selection on the output screen.
 - Queuing limits use the literal string `infinity` for unbounded. An empty limit is read by TORA as 0, which overflows the solver on any output selection. A finite system limit above the source limit is rejected, and lambda at or above mu times servers with both limits infinite has no steady state and is rejected.
