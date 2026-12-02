@@ -324,6 +324,77 @@ def _ctypes_menu_command_id(main_hwnd, path):
 _PRINTER_READY_CACHE: dict[str, bool] = {}
 
 
+# Speed round 6: the whole file-printer setup as ONE PowerShell script
+# (was 6 separate `powershell -NoProfile` spawns, ~9.5 s cold start on
+# the first solve). The script prints one STEP line per stage and
+# "SETUP OK" at the end; any failure exits 1 with a "STEP <name> FAIL"
+# line. The txt path arrives as $args[0] so no quoting of the Windows
+# path is needed. __PRINTER__ is replaced with PRINT_PRINTER_NAME.
+_PRINTER_SETUP_PS = r'''
+$txtPath = '__TXTPATH__'
+function Step-Fail($step, $msg) {
+  $clean = ($msg -replace '\s+', ' ').Trim()
+  Write-Output "STEP $step FAIL: $clean"
+  exit 1
+}
+if (-not $txtPath) { Step-Fail 'Setup-Args' 'txt path argument missing' }
+# 1. Remove leftovers from a previous run (ignore errors).
+Remove-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
+Remove-PrinterPort -Name $txtPath -ErrorAction SilentlyContinue
+# 2. Printer driver. Tolerate already-installed (the old code logged
+#    the return code and continued); fail only when the driver is
+#    genuinely missing afterwards.
+try {
+  Add-PrinterDriver -Name 'Generic / Text Only' -ErrorAction Stop
+  Write-Output 'STEP Add-PrinterDriver OK'
+} catch {
+  if (Get-PrinterDriver -Name 'Generic / Text Only' -ErrorAction SilentlyContinue) {
+    Write-Output 'STEP Add-PrinterDriver OK (already installed)'
+  } else {
+    Step-Fail 'Add-PrinterDriver' $_.Exception.Message
+  }
+}
+# 3. File port. Tolerate already-existing, same as the driver step.
+try {
+  Add-PrinterPort -Name $txtPath -ErrorAction Stop
+  Write-Output 'STEP Add-PrinterPort OK'
+} catch {
+  if ($txtPath -and (Get-PrinterPort -Name $txtPath -ErrorAction SilentlyContinue)) {
+    Write-Output 'STEP Add-PrinterPort OK (already exists)'
+  } else {
+    Step-Fail 'Add-PrinterPort' $_.Exception.Message
+  }
+}
+# 4. Printer (hard fail, as before).
+try {
+  Add-Printer -Name '__PRINTER__' -DriverName 'Generic / Text Only' -PortName $txtPath -ErrorAction Stop
+  Write-Output 'STEP Add-Printer OK'
+} catch {
+  Step-Fail 'Add-Printer' $_.Exception.Message
+}
+# 5. Set default.
+rundll32 printui.dll,PrintUIEntry /y /n '__PRINTER__'
+# 6. Verify: printer exists, points at the file port, and is the
+#    default (poll briefly for the default flag to settle). The old
+#    code only checked the printer name, which the Get-Printer error
+#    text itself contains -- so a missing printer could pass it.
+$ok = $false
+for ($i = 0; $i -lt 6; $i++) {
+  $p = Get-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
+  $d = Get-CimInstance Win32_Printer -Filter "Name='__PRINTER__'" -ErrorAction SilentlyContinue
+  if ($p -and $p.PortName -eq $txtPath -and $d -and $d.Default) { $ok = $true; break }
+  Start-Sleep -Milliseconds 500
+}
+if (-not $ok) {
+  $p = Get-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
+  $d = Get-CimInstance Win32_Printer -Filter "Name='__PRINTER__'" -ErrorAction SilentlyContinue
+  $state = 'printer=' + $(if ($p) { 'present' } else { 'missing' }) + ' port=' + $(if ($p) { $p.PortName } else { '-' }) + ' default=' + $(if ($d) { "$($d.Default)" } else { '-' })
+  Step-Fail 'Verify-Default' $state
+}
+Write-Output 'SETUP OK'
+'''.replace("__PRINTER__", PRINT_PRINTER_NAME)
+
+
 def parse_print_output(text: str) -> dict:
     """Parse TORA's print file into a structured solution.
 
@@ -2850,10 +2921,26 @@ class ToraDriver:
         Cached per machine (fix 3): the printer/port live on the
         machine, not in the driver, and the MCP server builds a
         fresh driver per tool call -- a per-instance flag re-ran
-        the 6 PowerShell calls on EVERY solve. The module-level
-        cache is keyed by txt path and every reuse re-verifies via
-        win32print; a changed workdir or a deleted printer falls
-        back to the full setup. Returns the txt path.
+        the setup on EVERY solve. The module-level cache is keyed
+        by txt path and every reuse re-verifies via win32print;
+        a changed workdir or a deleted printer falls back to the
+        full setup. Returns the txt path.
+
+        Speed round 6: the whole setup is ONE PowerShell script
+        invocation (_PRINTER_SETUP_PS; was 6 separate powershell
+        spawns, ~9.5 s cold start on the first solve). The script
+        prints one STEP line per stage and SETUP OK at the end;
+        any failure exits 1 with a STEP <name> FAIL line, which
+        is raised here naming the failed step. Failure modes
+        preserved: missing driver, bad port, Add-Printer failure,
+        default-set failure, verification failure. The txt path is
+        embedded as a single-quoted PowerShell literal (''-escaped,
+        as the old 6-call code did) -- passing it via $args does
+        NOT work with `powershell -Command <string>`: trailing
+        args are appended to the command text and $args stays
+        empty, which made every round-6 run fail at Add-Printer
+        with a null PortName. The script also fails fast with a
+        named Setup-Args step if the path is ever empty.
         """
         txt_path = os.path.join(self.workdir, "tora-out.txt")
         if _PRINTER_READY_CACHE.get(txt_path) and \
@@ -2861,37 +2948,20 @@ class ToraDriver:
             self._file_printer_ready = True
             return txt_path
 
-        def ps(script: str):
-            r = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", script],
-                capture_output=True, text=True, timeout=120)
-            return r.returncode, (r.stdout + r.stderr)[:500]
-
-        # Remove leftovers from a previous run (ignore errors).
-        ps(f"Remove-Printer -Name '{PRINT_PRINTER_NAME}' "
-           "-ErrorAction SilentlyContinue; "
-           f"Remove-PrinterPort -Name '{txt_path}' "
-           "-ErrorAction SilentlyContinue")
-        rc, out = ps("Add-PrinterDriver -Name 'Generic / Text Only'")
-        self.log(f"Add-PrinterDriver rc={rc}: {out!r}")
-        rc, out = ps(f"Add-PrinterPort -Name '{txt_path}'")
-        self.log(f"Add-PrinterPort rc={rc}: {out!r}")
-        rc, out = ps(
-            f"Add-Printer -Name '{PRINT_PRINTER_NAME}' "
-            "-DriverName 'Generic / Text Only' "
-            f"-PortName '{txt_path}'")
-        self.log(f"Add-Printer rc={rc}: {out!r}")
-        if rc != 0:
+        script = _PRINTER_SETUP_PS.replace(
+            "__TXTPATH__", txt_path.replace("'", "''"))
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=120)
+        out = (r.stdout + r.stderr)[:500]
+        self.log(f"printer setup rc={r.returncode}: {out!r}")
+        if r.returncode != 0 or "SETUP OK" not in r.stdout:
+            failed = [ln for ln in r.stdout.splitlines()
+                      if ln.startswith("STEP ") and " FAIL: " in ln]
+            detail = failed[-1] if failed else out
             raise ToraGuiStepError(
                 "solve/setup-file-printer",
-                f"Add-Printer failed (rc={rc}): {out}")
-        ps("rundll32 printui.dll,PrintUIEntry /y /n "
-           f"'{PRINT_PRINTER_NAME}'")
-        _, out2 = ps(f"(Get-Printer -Name '{PRINT_PRINTER_NAME}').Name")
-        if PRINT_PRINTER_NAME not in out2:
-            raise ToraGuiStepError(
-                "solve/setup-file-printer",
-                f"could not set {PRINT_PRINTER_NAME} as default: {out2!r}")
+                f"printer setup failed (rc={r.returncode}): {detail}")
         self._file_printer_ready = True
         _PRINTER_READY_CACHE[txt_path] = True
         self.log(f"file printer {PRINT_PRINTER_NAME} ready -> {txt_path}")
