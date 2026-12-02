@@ -149,22 +149,23 @@ the LP header: L2/L3/L4 PROVEN INERT, L6=nvars, L7=ncons (see
 - `parse_print_output` against real print files: PROVEN for all
   modules; 7 real print fixtures in `test-fixtures/`.
 - End-to-end: `solve-lp` on `test.txt` → z=21, x1=3, x2=1.5: PASS
-  (MCP-E2E9 run 46796880055, LP step 26.8 s).
-- Full MCP e2e (run 46796880055, 154 s, 11/11 checks): LP z=21.0
-  (26.8 s), IP z=20.0 (18.8 s), Transport cost 60.0 (17.0 s),
-  Game value 2.0 (18.1 s), Network MST length 6.0 (13.1 s),
-  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (18.0 s).
-  Speed-fixed driver: previous e2e run 46781605568 took 507.7 s
-  (LP 87.4 s, IP 85.1 s, Transport 83.0 s, Game 83.0 s,
-  Network 82.0 s, Queuing 85.8 s) — ~5x faster after readiness
-  polling + fast win32 probes replaced fixed sleeps.
+  (MCP-E2E9 run 46800864798, LP step 27.4 s).
+- Full MCP e2e (run 46800864798, 130 s, 11/11 checks): LP z=21.0
+  (27.4 s), IP z=20.0 (11.8 s), Transport cost 60.0 (10.1 s),
+  Game value 2.0 (10.4 s), Network MST length 6.0 (10.0 s),
+  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (10.8 s).
+  Speed-fixed driver: pre-fix e2e run 46788960181 took 595 s
+  (LP 93.4 s, IP 90.7 s, Transport 87.8 s, Game 88.8 s,
+  Network 88.6 s, Queuing 95.6 s) — 595 s → 130 s total (~4.6x
+  faster) after readiness polling + fast win32 probes replaced
+  fixed sleeps.
 - Driver probes per module, same runner: Network Shortest (Floyd)
-  distance 3.0, route 1-2-3-4 (run 46796900445, 32.3 s); Network Max
-  Flow 14.0 (run 46796904150, 37.7 s); AMDK Transport Rp1,631,128
-  matching the journal optimum (run 46796911175, 32.0 s; Risop
+  distance 3.0, route 1-2-3-4 (run 46800906067); Network Max
+  Flow 14.0 (run 46800914807); AMDK Transport Rp1,631,128
+  matching the journal optimum (run 46800932453, 23.6 s; Risop
   round 2 was run 46788079624, 132 s). LP generalization 8 cases
   incl. minimize z=0, SIZE3 z=6, INFEASIBLE, UNBOUNDED
-  (run 46796883473, 20.3–25.0 s/case).
+  (run 46800874115, 147 s total).
 - Big-M rule (Risop rounds): M=10,000 works (max real cost 7,333);
   M=1,000,000 is KNOWN BAD — round 1 (run 46787284464) printed
   objective 0.000 with all-zero allocations and a scrambled basis,
