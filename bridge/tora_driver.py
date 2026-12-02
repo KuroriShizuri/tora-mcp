@@ -44,6 +44,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -322,6 +323,17 @@ def _ctypes_menu_command_id(main_hwnd, path):
 
 
 _PRINTER_READY_CACHE: dict[str, bool] = {}
+
+# Speed round 7: single-flight registry for the background printer
+# setup. One flight per txt path: {"event": threading.Event(),
+# "ok": bool | None, "detail": str}. The FIRST driver for a path
+# starts the warm-up thread (from __init__); later drivers (the
+# MCP server builds a fresh driver per tool call) wait on the SAME
+# event instead of starting a second PowerShell run. The thread
+# sets "ok" BEFORE setting the event, so a waiter that sees the
+# event also sees the outcome. Guarded by _PRINTER_SETUP_LOCK.
+_PRINTER_SETUP_FLIGHTS: dict[str, dict] = {}
+_PRINTER_SETUP_LOCK = threading.Lock()
 
 
 # Speed round 6: the whole file-printer setup as ONE PowerShell script
@@ -1364,6 +1376,29 @@ class ToraDriver:
         self.log = log
         self.proc: subprocess.Popen | None = None
         self._file_printer_ready = False
+        # Speed round 7: background warm-up. The printer setup costs
+        # ~6.8 s on the cold first solve (trace run 46803737435) --
+        # starting it here lets it overlap the ~10 s of GUI work
+        # (launch + menu + file open + solve) before the print step
+        # needs the printer. Single-flight per txt path: only the
+        # first driver starts a thread; later drivers (the MCP
+        # server builds a fresh driver per tool call) wait on the
+        # same flight event in _setup_file_printer(). Windows only;
+        # on Linux no thread is started and the sync path is
+        # unchanged. Daemon thread -- it never blocks process exit.
+        if is_windows():
+            txt_path = os.path.join(self.workdir, "tora-out.txt")
+            with _PRINTER_SETUP_LOCK:
+                flight = _PRINTER_SETUP_FLIGHTS.get(txt_path)
+                start_thread = flight is None
+                if start_thread:
+                    _PRINTER_SETUP_FLIGHTS[txt_path] = {
+                        "event": threading.Event(),
+                        "ok": None, "detail": ""}
+            if start_thread:
+                threading.Thread(target=self._background_warmup,
+                                 name="tora-warmup",
+                                 daemon=True).start()
 
     # -- file part (works on any platform) -------------------------------
     def write_problem(self, problem: LPProblem, filename: str) -> str:
@@ -1456,8 +1491,11 @@ class ToraDriver:
         the reader validates L1 against the ELECTED module at open
         time, and a 4000 file opened while LP is elected gets the
         "Target file does not match format of elected TORA module"
-        warning (transport-grid run 46682882071). LP is the default
-        elected module, so LP flows pass module=None.
+        warning (transport-grid run 46682882071). LP flows pass
+        module=None, and _solve_lp_file_open elects LP_MENU_TEXT
+        explicitly for them (round 7b: the radios are not
+        enumerable until a module is elected -- "LP is the default
+        elected module" only describes the reader's format default).
         With validate=False the printed numbers are returned WITHOUT
         the z = c.x + feasibility check — the black-box format
         experiment needs that, because a variant that changes the
@@ -2017,6 +2055,89 @@ class ToraDriver:
         self._log_process_windows()
         self._dump_identifiers(grid, "after-lp-based")
 
+    def _elect_module(self, app, main, module: str,
+                      submodule: str | None) -> None:
+        """Elect a module (MainMenu -> module item, then Escape).
+
+        Load-bearing for non-LP modules: the reader validates L1
+        against the ELECTED module at open time, so a 4000 file
+        opened while LP is elected gets the "Target file does not
+        match format of elected TORA module" warning
+        (transport-grid run 46682882071). LP is the default
+        elected module, so LP flows never call this. Raises
+        ToraGuiStepError("solve/elect-module") on failure.
+
+        SPEED round 7: this used to be the fallback after the
+        (dead) Path A menu attempt; the trace (run 46803737435)
+        proved Path A never opens the dialog, so election is now
+        the FIRST step for non-LP modules instead of a fallback.
+        """
+        # Logged FIRST so the trace probe can bound the menu-nav/
+        # elect step at the election's start (the "elected module"
+        # line fires at its end).
+        self.log(f"electing module {module!r}"
+                 + (f" / {submodule!r}" if submodule else ""))
+        try:
+            main.child_window(title="MainMenu",
+                              control_type="MenuItem").click_input()
+            self.log("clicked MainMenu (module election)")
+            self._wait_form_idle(main)
+            elected = False
+            for _attempt in range(2):
+                try:
+                    main.child_window(title=module,
+                                      control_type="MenuItem",
+                                      found_index=0).click_input()
+                    elected = True
+                    break
+                except Exception:
+                    # The MainMenu click may have toggled the
+                    # popup shut (trans2: 0 items found);
+                    # reopen it once and retry.
+                    main.child_window(
+                        title="MainMenu",
+                        control_type="MenuItem").click_input()
+                    self._wait_form_idle(main)
+            if not elected:
+                raise ToraGuiStepError(
+                    "solve/elect-module",
+                    f"module item {module!r} not found after "
+                    "reopening the MainMenu popup")
+            self.log(f"elected module {module!r}")
+            self._wait_form_idle(main)
+            if submodule is not None:
+                try:
+                    main.child_window(
+                        title_re=f".*{re.escape(submodule)}.*",
+                        control_type="MenuItem",
+                        found_index=0).click_input()
+                    self.log(f"clicked submodule matching "
+                             f"{submodule!r} (election)")
+                    self._wait_form_idle(main)
+                    self._dump_identifiers(main, "after-submodule")
+                except Exception as e_sub:
+                    self.log(f"submodule click failed (election, "
+                             f"non-fatal): {e_sub!r}")
+            try:
+                from pywinauto.keyboard import send_keys
+                send_keys("{ESC}")
+            except Exception:
+                pass
+            # Short budget: after ESC the popup closes
+            # asynchronously; a full idle-wait would burn its
+            # whole budget on a thread that is merely busy
+            # closing it (measured 5 s). The next click's
+            # resolution retries anyway.
+            self._wait_form_idle(main, timeout=1.0)
+            self._dump_identifiers(main, "after-module-elect")
+        except ToraGuiStepError:
+            raise
+        except Exception as e_mod:
+            raise ToraGuiStepError(
+                "solve/elect-module",
+                f"could not elect module {module!r}: {e_mod!r}"
+                ) from e_mod
+
     def _solve_lp_file_open(self, app, problem_path: str, timeout: float,
                             stop_at_output: bool = False,
                             stop_at_input: bool = False,
@@ -2054,194 +2175,35 @@ class ToraDriver:
             # screenshot shows the LP "Select Input Mode" group on this
             # form already, so its radio titles are the key evidence.
             self._dump_identifiers(main, "main-form")
-            # PATH A (primary): menu navigation MainMenu -> <module> ->
-            # "Select Existing File" (the string is proved in the
-            # binary). The menu bar has ONE item, 'MainMenu'; popup
-            # items ARE visible to UIA as descendants of the main
-            # form (run-9 File-popup dump proves it). Dump identifiers
-            # after each click so the log shows the popup contents.
-            # menu_text is the LP caption by default; a caller that
-            # elects another module (e.g. "Transportation model")
-            # navigates that module's submenu instead — the reader
-            # validates L1 against the ELECTED module at open time,
-            # so a 4000 file needs the Transportation module elected
-            # (transport-grid run 46682882071).
-            menu_text = module if module is not None else LP_MENU_TEXT
+            # PATH A SKIPPED BY DESIGN (SPEED round 7, speed-trace
+            # run 46803737435): the menu tree holds no "Select
+            # Existing File" item (it is the Option2 radio, not a
+            # menu item), WM_COMMAND posts nothing, the UIA menu
+            # path fails searching for the missing item (~1.1 s of
+            # untimed resolution), win32 menu_select lies, and the
+            # 1.0 s verify poll always fails -- 6/6 trace solves
+            # opened the dialog via Path B. The dead attempt cost
+            # ~3.0 s per solve, so it is gone. ELECTION (the reader
+            # validates L1 against the elected module) now runs
+            # first, directly -- for EVERY module including LP
+            # (round 7b: the radios are not enumerable until a
+            # module is elected; LP elects LP_MENU_TEXT).
+            menu_errors = ["Path A skipped by design (proven dead: "
+                           "DIALOG-TRIGGER.md + speed-trace 46803737435)"]
+            # ELECTION IS LOAD-BEARING FOR EVERY MODULE, INCLUDING
+            # LP (round 7b, traces 46805446548 + 46806330003): the
+            # menu form's option buttons are not enumerable until a
+            # module is elected -- both LP runs without an election
+            # failed Path B outright (no Option2 radio in the UIA
+            # tree, no visible option button in win32, even after
+            # a 5.0 s poll), while every LP run in history that
+            # elected first (via Path A) found the radios. "LP is
+            # the default elected module" only means the READER
+            # defaults to the LP format, not that the radios are
+            # shown. So LP elects "Linear Programming" explicitly.
+            self._elect_module(app, main,
+                               module or LP_MENU_TEXT, submodule)
             opened = False
-            menu_errors = []
-            # WM_COMMAND first (fix 5): posts the menu click's own
-            # message straight to the form -- no UIA tree walk, no
-            # 5 s resolution when it fails. Falls back to UIA below.
-            main_hwnd = self._hwnd(main)
-            if main_hwnd:
-                cmd_path = ["MainMenu", menu_text]
-                if submodule is not None:
-                    cmd_path.append(submodule)
-                cmd_path.append(SELECT_EXISTING_FILE)
-                if self._win32_menu_command(main_hwnd, cmd_path):
-                    self.log("opened the Open dialog via WM_COMMAND: "
-                             + " -> ".join(cmd_path))
-                    opened = True
-            if not opened:
-                try:
-                    main.child_window(title="MainMenu",
-                                      control_type="MenuItem").click_input()
-                    self.log("clicked MainMenu")
-                    self._wait_form_idle(main)
-                    self._dump_identifiers(main, "after-mainmenu")
-                    # Exact title: the regex matched TWO "Linear Programming"
-                    # MenuItems in run 10 (ElementAmbiguousError) — the
-                    # popup items appear twice in the UIA tree (top-level
-                    # Menu + nested Dialog->Menu; trans2 dump proves it
-                    # for 'Transportation model' too). found_index=0 picks
-                    # the first, the same trick that worked for Algebraic
-                    # / Final solution (runs 23-24).
-                    main.child_window(title=menu_text,
-                                      control_type="MenuItem",
-                                      found_index=0).click_input()
-                    self.log(f"clicked {menu_text} menu (UIA)")
-                    self._wait_form_idle(main)
-                    self._dump_identifiers(main, "after-lp")
-                    # Submodule (e.g. Network -> "Spanning"): matched by
-                    # SUBSTRING, because the exact caption is unknown until
-                    # a probe dumps the popup. A failed submodule click is
-                    # NOT fatal -- the module may elect directly, and the
-                    # election fallback + Path B take over below.
-                    if submodule is not None:
-                        try:
-                            main.child_window(
-                                title_re=f".*{re.escape(submodule)}.*",
-                                control_type="MenuItem",
-                                found_index=0).click_input()
-                            self.log(f"clicked submodule matching "
-                                     f"{submodule!r} (UIA)")
-                            self._wait_form_idle(main)
-                            self._dump_identifiers(main, "after-submodule")
-                        except Exception as e_sub:
-                            self.log(f"submodule click failed (non-fatal): "
-                                     f"{e_sub!r}")
-                    main.child_window(title=SELECT_EXISTING_FILE,
-                                      control_type="MenuItem").click_input()
-                    self.log("clicked Select Existing File (UIA)")
-                    opened = True
-                except Exception as e_uia:
-                    menu_errors.append(f"UIA: {e_uia!r}")
-                    self.log(f"UIA menu path failed, trying win32 menu_select: {e_uia!r}")
-                    try:
-                        from pywinauto import Application as App32
-                        app32 = App32(backend="win32").connect(
-                            process=self.proc.pid, timeout=10)
-                        main32 = app32.window(title="TORA  ",
-                                              class_name="ThunderRT6FormDC")
-                        main32.wait("visible", timeout=10)
-                        main32.menu_select(
-                            f"MainMenu -> {menu_text} -> {SELECT_EXISTING_FILE}")
-                        self.log(f"win32 menu_select worked: MainMenu -> {menu_text} -> Select Existing File")
-                        opened = True
-                    except Exception as e32:
-                        menu_errors.append(f"win32: {e32!r}")
-                        self.log(f"win32 menu_select failed: {e32!r}")
-                        if module is not None:
-                            # No keyboard fallback for non-LP modules
-                            # (Alt+L, S is LP-specific); the election
-                            # fallback below + Path B take over.
-                            self.log("no keyboard fallback for non-LP module")
-                        else:
-                            try:
-                                from pywinauto.keyboard import send_keys
-                                main.set_focus()
-                                self._wait_form_idle(main)
-                                send_keys("%l")
-                                self._wait_form_idle(main)
-                                send_keys("s")
-                                self._wait_form_idle(main)
-                                self.log("keyboard fallback Alt+L, S sent")
-                                opened = True
-                            except Exception as e_kb:
-                                menu_errors.append(f"keyboard: {e_kb!r}")
-                                self.log(f"keyboard fallback failed: {e_kb!r}")
-            if opened:
-                # Verify the menu path really opened the dialog — win32
-                # menu_select "succeeds" without navigating (run 11: the
-                # popup stayed open). If no dialog, fall back to Path B.
-                # Fast win32 poll (fix 4): one EnumWindows pass costs
-                # milliseconds, where the old exists(timeout=3) burned
-                # the whole timeout whenever the dialog was absent.
-                # 1.0 s budget (round 5): the dialog appears in ~0.1 s
-                # when the trigger really works (Label5 evidence), so
-                # a 5 s budget burns 5 s on every lying menu_select.
-                # Path B is the fallback anyway, so a false negative
-                # costs nothing -- it just takes the reliable path.
-                if not self._win32_find_top(title_re=".*Open.*",
-                                            timeout=1.0):
-                    self.log("menu path claimed success but no Open dialog; "
-                             "falling back to the radio path")
-                    opened = False
-            if not opened and module is not None:
-                # Election fallback: Path A did not open the dialog,
-                # so elect the module directly (MainMenu -> module
-                # item, then Escape to close any submenu) and let
-                # Path B open the file dialog with the module elected.
-                # Failure here is fatal: without the election the
-                # reader rejects the file (module-mismatch warning).
-                try:
-                    main.child_window(title="MainMenu",
-                                      control_type="MenuItem").click_input()
-                    self.log("clicked MainMenu (module election)")
-                    self._wait_form_idle(main)
-                    elected = False
-                    for _attempt in range(2):
-                        try:
-                            main.child_window(title=module,
-                                              control_type="MenuItem",
-                                              found_index=0).click_input()
-                            elected = True
-                            break
-                        except Exception:
-                            # The MainMenu click may have toggled the
-                            # popup shut (trans2: 0 items found);
-                            # reopen it once and retry.
-                            main.child_window(
-                                title="MainMenu",
-                                control_type="MenuItem").click_input()
-                            self._wait_form_idle(main)
-                    if not elected:
-                        raise ToraGuiStepError(
-                            "solve/elect-module",
-                            f"module item {module!r} not found after "
-                            "reopening the MainMenu popup")
-                    self.log(f"elected module {module!r}")
-                    self._wait_form_idle(main)
-                    if submodule is not None:
-                        try:
-                            main.child_window(
-                                title_re=f".*{re.escape(submodule)}.*",
-                                control_type="MenuItem",
-                                found_index=0).click_input()
-                            self.log(f"clicked submodule matching "
-                                     f"{submodule!r} (election)")
-                            self._wait_form_idle(main)
-                            self._dump_identifiers(main, "after-submodule")
-                        except Exception as e_sub:
-                            self.log(f"submodule click failed (election, "
-                                     f"non-fatal): {e_sub!r}")
-                    try:
-                        from pywinauto.keyboard import send_keys
-                        send_keys("{ESC}")
-                    except Exception:
-                        pass
-                    # Short budget: after ESC the popup closes
-                    # asynchronously; a full idle-wait would burn its
-                    # whole budget on a thread that is merely busy
-                    # closing it (measured 5 s). The next click's
-                    # resolution retries anyway.
-                    self._wait_form_idle(main, timeout=1.0)
-                    self._dump_identifiers(main, "after-module-elect")
-                except Exception as e_mod:
-                    raise ToraGuiStepError(
-                        "solve/elect-module",
-                        f"could not elect module {module!r}: {e_mod!r}"
-                        ) from e_mod
             if not opened:
                 # PATH B (RE-proven, DIALOG-TRIGGER.md): the file dialog
                 # opens ONLY from a click on the Label5 text ("Scientific
@@ -2290,6 +2252,42 @@ class ToraDriver:
                         main.wait("visible", timeout=3)
                     except Exception:
                         pass
+                    # Wait for the radios to exist (SPEED round 7b,
+                    # trace 46805446548 run 1): on the cold first
+                    # solve the menu form is visible ~0.3 s before
+                    # its option buttons are enumerable -- both the
+                    # win32 lookup and the UIA radio resolution
+                    # failed at t=3.2 s, failing LP outright. LP is
+                    # the only module without an election step, so
+                    # it is the only one that reaches Path B this
+                    # early. Poll up to 5.0 s; on timeout log and
+                    # try the click anyway (the loop fails loudly
+                    # with the step name if the radios never appear).
+                    if not self._win32_wait_option_buttons(timeout=5.0):
+                        self.log("no option buttons after 5.0 s; "
+                                 "trying the radio click anyway")
+                    # Label5 coords, computed BEFORE the radio click
+                    # (round 7b): the option buttons exist on the
+                    # pre-click form but are NOT enumerable after
+                    # the click -- the post-click lookup failed on
+                    # all 11 runs so far (6 old trace + 5 new) and
+                    # burned a 2.0 s poll each time. One-shot
+                    # enumeration now; the hardcoded (524, 324)
+                    # fallback stays (it equals right+100/mid-y of
+                    # the Scientific radio in every run dump).
+                    _lb_hwnd, _lb_rects = (
+                        self._win32_option_button_rects(timeout=0.0))
+                    if _lb_rects:
+                        _l, _lb_top, _lb_right, _lb_bottom = max(
+                            _lb_rects, key=lambda r: r[1])
+                        label5_x = _lb_right + 100
+                        label5_y = (_lb_top + _lb_bottom) // 2
+                        self.log(f"Label5 coords from live Option1 "
+                                 f"rect: ({label5_x}, {label5_y})")
+                    else:
+                        label5_x, label5_y = 524, 324
+                        self.log("Label5 coords: no option-button "
+                                 "rects pre-click; using known (524, 324)")
                     dialog_found = False
                     for attempt_no, radio_title in (
                             (1, "Option2"),
@@ -2310,13 +2308,31 @@ class ToraDriver:
                                 if attempt_no == 1 else None)
                             if clicked_hwnd is None:
                                 radio.click_input()
-                            # Short budget (see after-module-elect): the
-                            # radio click may replace the main form and
-                            # the thread is busy settling; a full 5 s
-                            # idle-wait burns ~3-4 s here (measured in
-                            # the speed regression). The next step
-                            # re-resolves the form and retries anyway.
-                            self._wait_form_idle(main, timeout=1.0)
+                            # Fresh-hwnd idle wait (SPEED round 7):
+                            # the radio click REPLACES the main form,
+                            # so the pre-click `main` wrapper is stale
+                            # and _wait_form_idle(main) burns 3.5 s
+                            # resolving its dead UIA tree (speed-trace
+                            # run 46803737435: the _wait_idle probe
+                            # itself returns in 0.0 s -- the thread is
+                            # idle; the cost is _hwnd() on the stale
+                            # wrapper). Wait on a FRESH win32 hwnd
+                            # instead: the clicked radio (same UI
+                            # thread) or the current top-level form
+                            # (the find polls up to 1.0 s, which also
+                            # rides out the form replacement). When
+                            # no form hwnd exists yet, skip the wait
+                            # -- the re-resolve below retries anyway.
+                            _idle_hwnd = (clicked_hwnd or
+                                          self._win32_find_top(
+                                              title_re="^TORA ",
+                                              class_name="ThunderRT6FormDC",
+                                              timeout=1.0))
+                            if _idle_hwnd:
+                                self._wait_idle(_idle_hwnd, timeout=1.0)
+                            else:
+                                self.log("post-radio idle wait skipped "
+                                         "(no current form hwnd yet)")
                             # Selection check WITHOUT a re-find: the
                             # wrapper used for the click can go stale
                             # (run 13: is_selected raised
@@ -2337,72 +2353,42 @@ class ToraDriver:
                         except Exception as e_r:
                             self.log(f"attempt {attempt_no}: radio click failed: {e_r!r}")
                             continue
-                        # Lower "Option1" radio = Scientific Notation;
-                        # its label text (Label5) sits to its right.
-                        # Win32 first: EnumChildWindows for the VB6
-                        # option-button class is one fast pass, where
-                        # the old descendants() call walked the whole
-                        # UIA tree. UIA second; known coords last.
-                        # The radio click may REPLACE the main form (a new
-                        # ThunderRT6FormDC hwnd appears; the old `main`
-                        # wrapper goes stale -- measured in the speed
-                        # regression: 0x400c6 -> 0x500c6). Re-resolve the
-                        # CURRENT form first, and walk descendants
-                        # recursively (radios sit inside Frames).
-                        try:
-                            main = app.window(title_re="^TORA ",
-                                              class_name="ThunderRT6FormDC")
-                            main.wait("visible", timeout=3)
-                        except Exception:
-                            pass
-                        try:
-                            main_hwnd_b = self._win32_find_top(
-                                title_re="^TORA ",
-                                class_name="ThunderRT6FormDC", timeout=0.0)
-                            if not main_hwnd_b:
-                                main_hwnd_b = self._hwnd(main)
-                            opt_rects: list[tuple[int, int, int, int]] = []
-                            if main_hwnd_b:
-                                import win32gui
-                                for (ch, cls, _t) in _win32_descendants(
-                                        main_hwnd_b):
-                                    if cls == "ThunderRT6OptionButton":
-                                        try:
-                                            opt_rects.append(
-                                                win32gui.GetWindowRect(ch))
-                                        except Exception:
-                                            pass
-                            if not opt_rects:
-                                raise RuntimeError(
-                                    "no ThunderRT6OptionButton children")
-                            _l, top, right, bottom = max(
-                                opt_rects, key=lambda r: r[1])
-                            x = right + 100
-                            y = (top + bottom) // 2
-                        except Exception as e_o:
-                            self.log(f"attempt {attempt_no}: win32 Option1 "
-                                     f"lookup failed ({e_o!r}); trying UIA")
-                            try:
-                                opts = main.descendants(
-                                    title="Option1",
-                                    control_type="RadioButton")
-                                sci = max(opts,
-                                          key=lambda w: w.rectangle().top)
-                                r = sci.rectangle()
-                                x = r.right + 100
-                                y = (r.top + r.bottom) // 2
-                            except Exception as e_o2:
-                                # Fallback: known rects from DIALOG-TRIGGER.md
-                                # (Scientific radio L407,T318,R424,B331; form
-                                # geometry identical in every run dump).
-                                self.log(f"attempt {attempt_no}: Option1 lookup "
-                                         f"failed ({e_o2!r}); using known Label5 "
-                                         "coords (524, 324)")
-                                x, y = 524, 324
+                        # The win32 poll below already proves the new
+                        # form exists (0.22 s on the cold LP run,
+                        # trace 46807111144). Do NOT wait on the
+                        # wrapper with UIA: the wait burned 5.14 s
+                        # even with a 1 s timeout -- the freshly
+                        # swapped UIA tree is slow to search and the
+                        # wait retries past its nominal timeout.
+                        # Resolution happens lazily on next use
+                        # (screenshot/dump tolerate failure, and the
+                        # fill section re-resolves).
+                        self._win32_find_top(
+                            title_re="^TORA ",
+                            class_name="ThunderRT6FormDC", timeout=3.0)
+                        main = app.window(title_re="^TORA ",
+                                          class_name="ThunderRT6FormDC")
+                        # Label5 coords were computed BEFORE the radio
+                        # click (round 7b) -- the option buttons are
+                        # not enumerable after the click, so no
+                        # lookup happens here anymore.
+                        x, y = label5_x, label5_y
                         from pywinauto import mouse
-                        mouse.click(coords=(x, y))
+                        # Posted mouse messages first (SPEED round 7):
+                        # VB6 hit-tests its windowless labels itself,
+                        # so WM_LBUTTONDOWN/UP posted to the form hwnd
+                        # at the label's client coords normally fires
+                        # Label5_Click -- no UIA mouse round trip.
+                        # Falls back to mouse.click when posting is
+                        # unavailable; the dialog poll below retries
+                        # with a real mouse click if the post did not
+                        # open the dialog.
+                        posted = self._post_label5_click(None, x, y)
+                        if not posted:
+                            mouse.click(coords=(x, y))
                         self.log(f"attempt {attempt_no}: clicked Label5 at "
-                                 f"screen ({x}, {y})")
+                                 f"screen ({x}, {y})"
+                                 f" ({'posted' if posted else 'mouse.click'})")
                         self._log_process_windows()
                         self._dump_identifiers(main, f"after-label5-{attempt_no}")
                         try:
@@ -2417,12 +2403,28 @@ class ToraDriver:
                         # Fast win32 poll (fix 4): the old sleep(2.0) +
                         # exists(timeout=5) burned up to 7 s when the
                         # dialog never appeared; the poll returns the
-                        # moment it shows (typically ~1 s).
+                        # moment it shows (typically ~0.1 s after a
+                        # working Label5 click -- trace 46803737435).
+                        # A posted click gets a 1.5 s budget first; if
+                        # the dialog still is not there, retry with a
+                        # real mouse click (proven) and the remaining
+                        # budget -- a failed post costs 1.5 s, not 5 s.
                         if self._win32_find_top(title_re=".*Open.*",
-                                                timeout=5.0):
+                                                timeout=1.5):
                             self.log(f"attempt {attempt_no}: Open dialog appeared")
                             dialog_found = True
                             break
+                        if posted:
+                            self.log(f"attempt {attempt_no}: no dialog after "
+                                     "posted Label5 click; retrying with "
+                                     "mouse.click")
+                            mouse.click(coords=(x, y))
+                            if self._win32_find_top(title_re=".*Open.*",
+                                                    timeout=3.5):
+                                self.log(f"attempt {attempt_no}: Open dialog "
+                                         "appeared (mouse.click retry)")
+                                dialog_found = True
+                                break
                         self.log(f"attempt {attempt_no}: no Open dialog after "
                                  "Label5 click")
                     if not dialog_found:
@@ -2441,12 +2443,12 @@ class ToraDriver:
                         "menu path failed (" + "; ".join(menu_errors) + "); "
                         "Label5 path failed: " + repr(e_b)
                     ) from e_b
-            # Path A should have opened the file dialog directly.
-            # (Path B raises before reaching here.)
-            # Run 10: win32 menu_select "worked" yet no "Open" dialog
-            # appeared in 10 s. Record the actual state first: process
-            # windows (a dialog shows up here with its title) +
-            # identifiers + screenshot, then wait for the dialog.
+            # Path B raises before reaching here, so the dialog must
+            # be open at this point. Run 10: win32 menu_select
+            # "worked" yet no "Open" dialog appeared in 10 s. Record
+            # the actual state first: process windows (a dialog shows
+            # up here with its title) + identifiers + screenshot,
+            # then wait for the dialog.
             self._wait_form_idle(main)
             self._log_process_windows()
             self._dump_identifiers(main, "after-select-file")
@@ -2461,6 +2463,16 @@ class ToraDriver:
                     self.log(f"after-menu screenshot saved: {shot}")
             except Exception as e:
                 self.log(f"after-menu screenshot failed: {e!r}")
+            # UIA fill (SPEED round 7b): the win32 fill was REMOVED
+            # after three traces proved BM_CLICK cannot confirm this
+            # dialog -- it is the Vista IFileDialog, and neither IDOK
+            # nor the SplitButton responds to a posted BM_CLICK
+            # (dialog never closed in 1.5 s, 6/6 runs each; traces
+            # 46807111144, 46807556136). Only a real mouse click on
+            # the SplitButton confirms it, which is what UIA
+            # click_input does. The win32 WM_SETTEXT itself was
+            # proven (read-back verified 6/6), but the click is the
+            # load-bearing part, so the whole fill stays UIA.
             dlg = app.window(title_re=".*Open.*")
             dlg.wait("visible", timeout=10)
             # Dump the dialog first: run 14 proved it has FIVE Edit
@@ -2690,7 +2702,9 @@ class ToraDriver:
                         auto_id="15", control_type="ComboBox",
                         found_index=0)
                     combo.wait("visible", timeout=10)
-                    combo.select("Automated B&B")
+                    if not self._select_combo_win32(combo,
+                                                    "Automated B&B"):
+                        combo.select("Automated B&B")
                     self.log("selected Automated B&B output option")
                 except Exception as e_cb:
                     self.log(f"IP output-option select failed: {e_cb!r}")
@@ -2709,7 +2723,8 @@ class ToraDriver:
                         auto_id="15", control_type="ComboBox",
                         found_index=0)
                     combo_q.wait("visible", timeout=10)
-                    combo_q.select("Scenario1")
+                    if not self._select_combo_win32(combo_q, "Scenario1"):
+                        combo_q.select("Scenario1")
                     self.log("selected Scenario1 output option")
                 except Exception as e_cb:
                     raise ToraGuiStepError(
@@ -2736,12 +2751,15 @@ class ToraDriver:
                         auto_id="13", control_type="ComboBox",
                         found_index=0)
                     combo_from.wait("visible", timeout=10)
-                    combo_from.select(f"N{from_node}")
+                    if not self._select_combo_win32(combo_from,
+                                                    f"N{from_node}"):
+                        combo_from.select(f"N{from_node}")
                     combo_to = out_form_s.child_window(
                         auto_id="11", control_type="ComboBox",
                         found_index=0)
                     combo_to.wait("visible", timeout=10)
-                    combo_to.select(f"N{to_node}")
+                    if not self._select_combo_win32(combo_to, f"N{to_node}"):
+                        combo_to.select(f"N{to_node}")
                     self.log(f"selected From N{from_node} / To N{to_node}")
                 except Exception as e_cb:
                     raise ToraGuiStepError(
@@ -2763,7 +2781,9 @@ class ToraDriver:
                         auto_id="15", control_type="ComboBox",
                         found_index=0)
                     combo_f.wait("visible", timeout=10)
-                    combo_f.select("Maximum flows")
+                    if not self._select_combo_win32(combo_f,
+                                                    "Maximum flows"):
+                        combo_f.select("Maximum flows")
                     self.log("selected Maximum flows output option")
                 except Exception as e_cb:
                     raise ToraGuiStepError(
@@ -2912,7 +2932,82 @@ class ToraDriver:
         except Exception:
             return False
 
+    def _background_warmup(self) -> None:
+        """Background warm-up thread (SPEED round 7, Windows only).
+
+        Started once per txt path from __init__ (daemon,
+        single-flight). Warms UIA (import pywinauto +
+        Desktop(backend="uia")) and runs the printer setup, then
+        signals the flight event. Best-effort: any failure is
+        recorded in the flight dict -- the orchestrator falls back
+        to the synchronous setup -- never raised here. The thread
+        sets flight["ok"] BEFORE setting the event, so a waiter
+        that sees the event also sees the outcome.
+        """
+        txt_path = os.path.join(self.workdir, "tora-out.txt")
+        try:
+            from pywinauto import Desktop
+            Desktop(backend="uia")
+            self.log("background UIA warm-up done")
+        except Exception as e:
+            self.log(f"background UIA warm-up failed: {e!r}")
+        try:
+            self._setup_file_printer_sync()
+            ok, detail = True, ""
+        except Exception as e:
+            ok, detail = False, repr(e)
+        with _PRINTER_SETUP_LOCK:
+            flight = _PRINTER_SETUP_FLIGHTS.get(txt_path)
+            if flight is None:
+                flight = {"event": threading.Event(),
+                          "ok": None, "detail": ""}
+                _PRINTER_SETUP_FLIGHTS[txt_path] = flight
+            flight["ok"] = ok
+            flight["detail"] = detail
+            flight["event"].set()
+        self.log(f"background printer setup finished: ok={ok}"
+                 + ("" if ok else f" ({detail!r})"))
+
     def _setup_file_printer(self) -> str:
+        """Orchestrator: return the txt path, with the printer ready.
+
+        Fast path first (cache + win32print re-verify, ms). Then
+        wait on the background warm-up flight started at __init__
+        (120 s cap = the PowerShell timeout); a finished-OK flight
+        is re-verified via win32print before it is trusted. On
+        failure, timeout, or a failed re-verify, fall back to the
+        synchronous setup below -- the setup is idempotent, and a
+        re-run is safer than failing a solve on a warm-up thread
+        that died. Returns the txt path. (SPEED round 7.)
+        """
+        txt_path = os.path.join(self.workdir, "tora-out.txt")
+        if _PRINTER_READY_CACHE.get(txt_path) and \
+                self._printer_ready_fast(txt_path):
+            self._file_printer_ready = True
+            return txt_path
+        with _PRINTER_SETUP_LOCK:
+            flight = _PRINTER_SETUP_FLIGHTS.get(txt_path)
+            if flight is None:
+                flight = {"event": threading.Event(),
+                          "ok": None, "detail": ""}
+                _PRINTER_SETUP_FLIGHTS[txt_path] = flight
+        done = flight["event"].wait(timeout=120)
+        if done and flight["ok"]:
+            if self._printer_ready_fast(txt_path):
+                self._file_printer_ready = True
+                _PRINTER_READY_CACHE[txt_path] = True
+                return txt_path
+            self.log("background printer setup reported OK but "
+                     "win32print re-verify failed; retrying sync")
+        elif done:
+            self.log("background printer setup failed "
+                     f"({flight['detail']!r}); retrying sync")
+        else:
+            self.log("background printer setup timed out after "
+                     "120 s; retrying sync")
+        return self._setup_file_printer_sync()
+
+    def _setup_file_printer_sync(self) -> str:
         """Install a Generic / Text Only printer to a file port and
         make it the default, so TORA's "Write to Printer" writes the
         OUTPUT SUMMARY to a text file instead of erroring (probe 1:
@@ -3021,6 +3116,144 @@ class ToraDriver:
         except Exception as e:
             self.log(f"win32 Option2 click failed: {e!r}")
             return None
+
+    def _win32_option_button_rects(self, timeout: float = 2.0):
+        """(form_hwnd, rects) of the visible ThunderRT6OptionButton
+        children of the CURRENT TORA form, polled until found.
+
+        SPEED round 7: the radio click replaces the main form, and a
+        single _win32_find_top can return the DYING form (whose
+        children are already gone) -- the trace (run 46803737435)
+        shows the one-shot lookup failing with "no
+        ThunderRT6OptionButton children" on the cold LP solve, which
+        then fell through to the UIA descendants walk and the
+        hardcoded (524, 324) fallback. Polling every 100 ms across
+        ALL matching top-level forms until one of them HAS option
+        buttons rides out the replacement race. Returns
+        (None, []) on timeout (caller falls back to UIA / known
+        coords). Never raises.
+        """
+        import win32gui
+        deadline = time.monotonic() + timeout
+        while True:
+            forms = [(hwnd, title) for hwnd, title, cls
+                     in self._win32_top_windows()
+                     if cls == "ThunderRT6FormDC"
+                     and title.startswith("TORA ")]
+            for form_hwnd, _title in forms:
+                rects: list = []
+                for (ch, cls, _t) in _win32_descendants(form_hwnd):
+                    if cls != "ThunderRT6OptionButton":
+                        continue
+                    try:
+                        if win32gui.IsWindowVisible(ch):
+                            rects.append(win32gui.GetWindowRect(ch))
+                    except Exception:
+                        pass
+                if rects:
+                    return form_hwnd, rects
+            if forms and time.monotonic() >= deadline:
+                return forms[0][0], []
+            if time.monotonic() >= deadline:
+                return None, []
+            time.sleep(0.1)
+
+    def _win32_wait_option_buttons(self, timeout: float = 5.0) -> bool:
+        """True when a visible ThunderRT6OptionButton exists on a
+        current TORA form, polled until found. (SPEED round 7b.)
+
+        On the cold first solve the menu form is visible before
+        its option buttons are enumerable (trace 46805446548 run
+        1: both the win32 lookup and the UIA radio resolution
+        failed at t=3.2 s, failing LP outright -- LP is the only
+        module without an election step, so it reaches Path B
+        ~0.3 s after the splash dismiss, before the controls
+        exist). Polling here rides out the control-creation lag;
+        warm runs return immediately. Never raises.
+        """
+        import win32gui
+        deadline = time.monotonic() + timeout
+        while True:
+            for hwnd, title, cls in self._win32_top_windows():
+                if cls != "ThunderRT6FormDC":
+                    continue
+                if not title.startswith("TORA "):
+                    continue
+                for (ch, ccls, _t) in _win32_descendants(hwnd):
+                    if ccls != "ThunderRT6OptionButton":
+                        continue
+                    try:
+                        if win32gui.IsWindowVisible(ch):
+                            return True
+                    except Exception:
+                        pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    def _post_label5_click(self, form_hwnd, x: int, y: int) -> bool:
+        """Post WM_LBUTTONDOWN/UP for the Label5 click to the form.
+
+        VB6 labels are windowless, so there is no hwnd to message --
+        but VB6 hit-tests its windowless controls itself, so mouse
+        messages posted to the FORM hwnd at the label's CLIENT
+        coords normally fire Label5_Click (Opus round 2). Screen
+        coords are converted with ScreenToClient. Returns False
+        when no usable form hwnd can be found (caller falls back
+        to mouse.click). Never raises.
+        """
+        try:
+            import win32gui
+            if not form_hwnd:
+                form_hwnd = self._win32_find_top(
+                    title_re="^TORA ", class_name="ThunderRT6FormDC",
+                    timeout=0.0)
+            if not form_hwnd:
+                return False
+            cx, cy = win32gui.ScreenToClient(form_hwnd, (x, y))
+            lparam = (cy << 16) | (cx & 0xFFFF)
+            win32gui.PostMessage(form_hwnd, 0x0201, 1, lparam)
+            win32gui.PostMessage(form_hwnd, 0x0202, 0, lparam)
+            return True
+        except Exception as e:
+            self.log(f"posted Label5 click failed: {e!r}")
+            return False
+
+    def _select_combo_win32(self, combo_wrapper, value: str) -> bool:
+        """Select a ComboBox item via win32. True = verified selected.
+
+        SPEED round 7: UIA .select() costs ~1.1-1.2 s per ComboBox
+        (trace run 46803737435 -- the resolve + Select pattern +
+        wait). The win32 path is milliseconds: CB_FINDSTRINGEXACT
+        (0x0158) -> CB_SETCURSEL (0x014E) -> verify CB_GETCURSEL
+        (0x0147) -> post CBN_SELCHANGE (WM_COMMAND, 1 << 16 | id)
+        to the parent form, so VB6 runs its ComboBox_Change
+        handler exactly as if the user had picked the item.
+        Returns False on ANY failure (caller falls back to UIA
+        .select()). Never raises.
+        """
+        try:
+            import win32gui
+            combo_hwnd = self._hwnd(combo_wrapper)
+            if not combo_hwnd:
+                return False
+            idx = win32gui.SendMessage(combo_hwnd, 0x0158, -1, value)
+            if idx < 0:
+                return False
+            win32gui.SendMessage(combo_hwnd, 0x014E, idx, 0)
+            cur = win32gui.SendMessage(combo_hwnd, 0x0147, 0, 0)
+            if cur != idx:
+                return False
+            parent = win32gui.GetParent(combo_hwnd)
+            ctrl_id = win32gui.GetDlgCtrlID(combo_hwnd)
+            if parent:
+                win32gui.PostMessage(
+                    parent, 0x0111, (1 << 16) | ctrl_id, combo_hwnd)
+            self.log(f"win32 combo select: {value!r} (idx {idx})")
+            return True
+        except Exception as e:
+            self.log(f"win32 combo select failed: {e!r}")
+            return False
 
     def _click_button_win32(self, title: str) -> None:
         """Post BM_CLICK to a button by its exact win32 text.
