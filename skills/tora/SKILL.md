@@ -1,0 +1,186 @@
+---
+name: tora
+version: 1.0.0
+description: |
+  Solve Operations Research problems with the real TORA (Hamdy Taha) through the MCP bridge: linear programming, integer programming, transportation, zero-sum games, network models (minimal spanning tree, shortest route Floyd, max flow), and queuing. Every answer is computed by the genuine TORA.exe on Windows and validated independently. Use it when the user wants TORA's own result, a TORA-format problem, or a check against TORA.
+license: MIT
+compatibility: claude-code codex muse opencode
+---
+
+# TORA Skill
+
+Solve Operations Research problems with the real TORA, not a reimplementation. TORA is the tutorial software from Hamdy Taha's Operations Research textbook. It is a VB6 32-bit Windows program with no command line, no COM or automation interface, and no API. That was proven by reverse engineering, not assumed. The bridge in this workspace writes a TORA problem file, launches the real `tora.exe`, drives its GUI with pywinauto, and reads the answer from TORA's own print file. Nothing in the bridge computes a solution itself.
+
+## Guarantees that never bend
+
+- `tora.exe` is never modified. No patching, no memory injection, no edits to its calculation. Only the clicks a normal user makes, plus reading what TORA itself shows and prints.
+- No OCR anywhere. The answer is read from TORA's print file through a Generic/Text Only printer on a file port.
+- No solver replica. The parked scipy-based draft (in the author's workspace, not in this repo) is not used and must stay untouched.
+- Validation fails loudly. Every solve parses TORA's print output and recomputes the answer independently (feasibility plus objective for LP and IP, supply and demand plus cost for Transport, Nash equilibrium for Game, Kruskal for MST, Bellman-Ford for Shortest, Edmonds-Karp for Flow, birth-death for Queuing). A bad answer raises an error with the failed check named. Never present a TORA answer whose validation did not pass.
+
+## When to use
+
+Use this skill when the user asks to solve an Operations Research problem with TORA, hands you a TORA problem file, asks for a result that matches TORA, or wants a textbook problem checked against TORA. It covers six modules: Linear Programming, Integer Programming, Transportation, Zero-Sum Games, Network models, and Queuing analysis.
+
+## When not to use
+
+Do not use it when the user wants a fast or headless answer. TORA needs a live, unlocked Windows desktop and takes about 1.5 to 2 minutes per solve, most of it GUI waits. For a quick check, a batch of many problems, or a machine with no Windows desktop, use a plain solver such as HiGHS or scipy and say so. Do not use it for CPM/PERT, Matrix Inverse, or Simultaneous Equations: their type codes are mapped but no writer or driver path exists for them yet.
+
+## Setup
+
+The code lives in this repo (bridge and MCP only, MIT license; TORA itself is not included, bring your own licensed copy), under `bridge/`.
+
+- One-click setup on Windows, from the repo root, in an elevated PowerShell: run `.\bridge\setup-windows.ps1`. It copies the vendor files, verifies `tora.exe` is the known 2006 build by sha256 (`9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`), registers the OCX controls, installs the Python dependencies, and runs a status check. It never downloads anything and never modifies `tora.exe`.
+- Manual setup: Python 3.10 or newer, then `pip install mcp pywinauto`. The `mcp` package must be 2.x. The bridge imports pywinauto lazily, so file writing and the CLI still work on Linux, but solving needs Windows.
+- Environment: `TORA_EXE` is the path to `tora.exe` (default `C:\Program Files\vbTora98\tora.exe`), `TORA_WORKDIR` is the directory for generated problem files (default is the current directory).
+- MCP client configs for Claude Code CLI, Codex CLI, Pi, and OpenCode are in `bridge/configs/agent-cli-configs.md`.
+- Check readiness first: run `python tora_cli.py status --json` from the bridge directory and read the `driver` field. It says `ready` only on Windows with TORA found and pywinauto installed. On any other platform it says `unavailable_here` and the solve tools fail honestly with `unsupported_platform` while still returning the written problem file path.
+
+## The nine MCP tools
+
+The server is `bridge/tora_mcp_server.py` (stdio, MCP 2.x). It never computes a solution itself. Every solve tool writes the problem file, runs the real TORA on Windows, parses the print output, validates the answer, and returns JSON with `status`, the answer fields, `raw_text` (TORA's print text), and `problem_file`.
+
+- `solve_linear_programming(title, sense, variables, objective, constraints, lower_bounds, upper_bounds, integer_flags, filename)` solves an LP. Constraints are objects with `coeffs`, `sense` (`<=`, `>=`, `=`), and `rhs`. Returns `status`, `objective_value`, `variables`, `raw_text`, `problem_file`. Proven: Reddy Mikks, z = 21 at Exterior 3, Interior 1.5.
+- `solve_integer_programming(title, sense, variables, objective, constraints, lower_bounds, upper_bounds, filename)` solves an IP by branch and bound (Automated B and B). Integer flags default to `y` for every variable. Returns the same shape as the LP tool. Proven: Reddy IP, z = 20 at (4, 0).
+- `solve_transportation(title, sources, destinations, costs, supply, demand, filename)` solves a balanced Transportation problem. Supply total must equal demand total; the writer rejects unbalanced problems. Returns `status`, `objective_value`, `allocations`, `raw_text`, `problem_file`. Proven: 2 by 2, cost 60 at (10, 0, 5, 15).
+- `solve_game(title, payoffs, filename)` solves a two-person zero-sum game by the LP-based method. Payoffs are from Player A's point of view, rows are Player A, columns are Player B. Returns `status`, `value`, `a_mix`, `b_mix`, `payoffs`, `raw_text`, `problem_file`. Proven: [[2, 5], [1, 3]] gives value 2.00, saddle at (A1, B1).
+- `solve_network(title, weights, subtype, from_node, to_node, filename)` solves a Network model. Subtype is `mst` (Minimal Spanning Tree), `shortest` (Shortest Route, Floyd), or `flow` (Max Flow). For `shortest`, `from_node` defaults to 1 and `to_node` defaults to the last node. For `flow`, source is always N1 and sink is always Nn; TORA offers no source or sink selection. Proven: MST length 6.00 on 4 nodes; Shortest N1 to N4 is 3.00 via 1-2-3-4; Max Flow is 14.00 for capacities [[0, 10, 10, 0], [0, 0, 2, 4], [0, 0, 0, 10], [0, 0, 0, 0]].
+- `solve_queuing(title, lambda_rate, mu, servers, system_limit, source_limit, filename)` solves one M/M/c scenario. Limits default to the literal string `infinity`. Returns `status`, `scenario`, `model`, `system_limit`, `source_limit`, `lambda`, `mu`, `lambda_eff`, `rho`, `ls`, `lq`, `ws`, `wq`, `pn`, `pn_cum`, `raw_text`, `problem_file`. Proven: M/M/1 with lambda 2, mu 3, c 1 gives Ls 2.00, Lq 1.33, Ws 1.00, Wq 0.67, Rho 0.67.
+- `write_lp_file(title, sense, variables, objective, constraints, lower_bounds, upper_bounds, integer_flags, filename)` writes a TORA-format LP file. It works on any platform and returns the path plus a preview.
+- `list_modules()` returns the six modules with their driver status and notes.
+- `tora_status()` returns platform, `tora_path`, `tora_found`, `pywinauto_installed`, `workdir`, and `driver`.
+
+Proven end to end on Windows: MCP run 46781605568, all 11 checks passed in 507.7 seconds against the 9-tool server, and the local suite passes 87 tests. Details are in `bridge/TEST-EVIDENCE.md`.
+
+## The CLI
+
+`bridge/tora_cli.py` wraps the same driver for Bash use. All solve commands accept `--file` and `--json`. On non-Windows they fail honestly with `unsupported_platform` and print the problem file path.
+
+- `python tora_cli.py status --json` checks driver readiness.
+- `python tora_cli.py modules --json` lists the six modules.
+- `python tora_cli.py write-lp --title "Reddy Mikks" --sense Maximize --vars Exterior,Interior --objective 5,4 --constraints "6,4,<=,24;1,2,<=,6;-1,1,<=,1;0,1,<=,2" --out problem.txt` writes an LP file. Constraints are semicolon separated, each one comma separated as coefficients, sense, rhs.
+- `python tora_cli.py solve-lp --file test-template.txt --json` solves an LP file. Expected: `{"status": "optimal", "objective_value": 21, "variables": {"Exterior": 3, "Interior": 1.5}}`.
+- `python tora_cli.py solve-ip --file problem-ip.txt --json` solves an IP file.
+- `python tora_cli.py solve-transport --file problem-trans.txt --json` solves a Transport file.
+- `python tora_cli.py solve-game --file problem-game.txt --json` solves a Game file.
+- `python tora_cli.py solve-network --file problem-net.txt --subtype mst --json` solves a Network file. Subtype is `mst`, `shortest`, or `flow`; `shortest` also takes `--from` (default 1) and `--to` (default is the last node).
+- `python tora_cli.py solve-queuing --file problem-queue.txt --json` solves a Queuing file.
+
+## The Python driver
+
+`bridge/tora_driver.py` holds `ToraDriver` and the `MODULES` list. `bridge/tora_problem.py` holds the problem classes. The pattern is always the same: build the problem object, write it with `driver.write_problem(problem, filename)`, then solve it with `driver.solve_lp_file(path, module=..., solve_mode=...)`. Close the driver in a finally block.
+
+Reddy Mikks LP, the canonical example:
+
+```python
+from tora_driver import ToraDriver
+from tora_problem import LPConstraint, LPProblem
+
+problem = LPProblem(
+    title="Reddy Mikks", sense="Maximize",
+    var_names=["Exterior", "Interior"],
+    objective=[5, 4],
+    constraints=[
+        LPConstraint([6, 4], "<=", 24),
+        LPConstraint([1, 2], "<=", 6),
+        LPConstraint([-1, 1], "<=", 1),
+        LPConstraint([0, 1], "<=", 2),
+    ],
+)
+driver = ToraDriver(workdir=".")
+path = driver.write_problem(problem, "problem.txt")
+result = driver.solve_lp_file(path)  # z=21, Exterior 3, Interior 1.5
+```
+
+Transportation, the second canonical example (balanced 2 by 2, cost 60):
+
+```python
+from tora_problem import TransportProblem
+
+problem = TransportProblem(
+    title="Transport 2x2",
+    source_names=["S1", "S2"], dest_names=["D1", "D2"],
+    costs=[[1, 5], [4, 2]],
+    supply=[10, 20], demand=[15, 15],
+)
+path = driver.write_problem(problem, "problem-trans.txt")
+result = driver.solve_lp_file(path, module="Transportation model",
+                              solve_mode="transport")
+```
+
+The other constructors, same pattern:
+
+- `IPProblem(title, sense, var_names, objective, constraints, lower_bounds, upper_bounds, unrestrd_flags, integer_flags)` with integer flags defaulting to `y`. Solve with `module="Integer programming"`, `solve_mode="ip"`.
+- `GameProblem(title, payoffs)` with payoffs as an m by n list of lists. Solve with `module="Zero-Sum Games"`, `solve_mode="game"`.
+- `QueuingProblem(title, scenarios)` with each scenario as `[lambda, mu, servers, system_limit, source_limit]`. Solve with `module="Queuing analysis"`, `solve_mode="queuing"`.
+- `NetworkProblem(title, subtype, weights, extra="0")` with subtype `mst`, `shortest`, or `flow` and weights as an n by n adjacency matrix. Solve with `module="Network models"`, `submodule="Spanning"` and `solve_mode="network"` for MST, `submodule="Shortest"` and `solve_mode="shortest"` (plus `from_node` and `to_node`) for Shortest, `submodule="Flow"` and `solve_mode="flow"` for Max Flow.
+
+## Problem file formats
+
+Every TORA problem file is plain ASCII text, one field per line, fields double quoted, lines joined with CRLF. Line 1 is a type magic equal to the problem type times 1000. The header lines L2, L3, and L4 are inert for TORA's own solver (proven by black-box format experiments; any value solves the same). L6 and L7 carry counts TORA checks: L6 is nvars, sources, scenarios, or nodes depending on the type, and L7 is ncons or destinations. The writer's own reader still uses L3 as the count when parsing, so keep L3 consistent with the data even though TORA ignores it. Copy the writer's defaults; do not hand-edit header lines.
+
+Type map, from the reverse engineering:
+
+- 1 Matrix Inverse, L1 1000. No writer yet.
+- 2 Simultaneous Equations, L1 2000. No writer yet.
+- 3 Linear Programming, L1 3000.
+- 4 Transportation, L1 4000.
+- 5 Integer Programming, L1 5000.
+- 6 Queuing, L1 6000.
+- 7 Network, L1 7001 for MST, 7002 for Shortest, 7004 for Max Flow.
+- 8 CPM/PERT, L1 8001 and 8002. Not built.
+- 9 Game, L1 9000.
+
+Per-type layout:
+
+- LP: 8 header lines. L5 is the title, L6 is nvars, L7 is ncons, L8 is the sense (`Maximize` or `Minimize`). Data is (ncons + 5) grid rows by (nvars + 2) fields: variable names, objective coefficients, one row per constraint (coefficients, sense, rhs), lower bounds, upper bounds, integer flags. Total lines are 8 + (ncons + 5) * (nvars + 2). Reddy Mikks (2 vars, 4 constraints) is 44 lines. The shipped template is `bridge/test-template.txt`.
+- IP: same as LP plus one extra data row, the unrestr'd flags, between the upper bounds and the integer flags. Total lines are 8 + (ncons + 6) * (nvars + 2).
+- Transport: 7 header lines, no L8. L6 is the number of sources, L7 is the number of destinations. Data is (sources + 2) rows by (destinations + 2) fields: destination names, one row per source (source name, costs, supply), then demands plus the total supply. Total lines are 7 + (sources + 2) * (destinations + 2). Only balanced problems are supported.
+- Game: 7 header lines, no L8. L6 is Player A strategies (rows), L7 is Player B strategies (columns). Data is m by n payoffs, row-major. Total lines are 7 + m * n.
+- Queuing: 6 header lines, no L7 or L8. L6 is the number of scenarios. Data is one row of 5 fields per scenario: Lambda, Mu, number of Servers, System Limit, Source Limit. Total lines are 6 + N * 5.
+- Network: 6 header lines, no L7 or L8. L6 is the number of nodes. Data is (n + 1) by (n + 1) fields plus one extra field: an extra all-zero row first, then one row per node whose first field lands in the row-label column and is consumed, followed by that node's weights. Total lines are 6 + (n + 1) * (n + 1) + 1. For n = 4 that is 32 lines.
+
+Write TORA files only the way `to_file` does it:
+
+```python
+with open(path, "w", encoding="ascii", newline="") as f:
+    f.write("\r\n".join(lines) + "\r\n")
+```
+
+This is the double-CR rule, and it is not optional. Writing with `newline="\r\n"` double-translates every line ending to `\r\r\n`, which misaligns all of TORA's VB6 `Input #` readers and manufactures false anomalies. That bug once made a correct Transport header and a correct IP grid look broken. Always write with `newline=""` plus an explicit `"\r\n"` join and a trailing `"\r\n"`.
+
+## Big-M for forbidden routes
+
+Confirmed by two runs on 2026-12-02, on the same AMDK transportation problem (3 sources by 11 destinations with a dummy column, largest real cost 7,333, expected optimum Rp1,631,128).
+
+- Use a small Big-M just above the largest real cost in the problem. M = 10,000 is CONFIRMED working when the largest real cost is 7,333, about 1.4 times the max real cost.
+- M = 1,000,000 is KNOWN BAD. Round 1, run 46787284464, used it on the forbidden cells and TORA printed objective value 0.000 with all allocations zero and a scrambled basis (one destination row repeated six times). The driver's `validate_transport` caught it in the run, so no wrong answer was passed off. The input file was proven correct, so the failure is a solver-side reaction to the Big-M value, not a file or driver error.
+- Round 2, run 46788079624, used M = 10,000 and solved correctly: objective 1,631,128.000, matching the journal's Rp1,631,128, with allocations matching Table 3.2 exactly (KL sends TB 100, TS 450, TC 272, TM 90, CM 65, D 316; KA sends SJ 1205, SM 450, TK 255, D 2854; MA sends SW 705, TA 457, D 3056). Evidence: run 46788079624 in the author's private proof repo (`objective_matches_journal: true`, `allocations_check.match: true`); the full result file lives in the author's workspace, not in this repo.
+- Do not generalize past what was tested. 10,000 worked at a max real cost of 7,333. For a problem with a much larger max real cost, scale the Big-M to stay just above it. Never use 1,000,000.
+
+## Limits
+
+- Windows only. No headless mode: TORA needs a live Windows desktop, and on a laptop the window visibly opens and clicks. The machine must stay awake and unlocked while the agent works.
+- About 1.5 to 2 minutes per solve on a GitHub Actions runner. The math is instant; the time is GUI waits and fixed sleeps. There is no Bash or CLI path inside TORA itself; the bridge is the only path.
+- Network Shortest is Floyd only. Clicking `Shortest routes` goes straight to Floyd's output summary. Dijkstra has no reachable click path in the GUI.
+- Network Max Flow is N1 to Nn only. TORA offers no source or sink selection on the output screen.
+- Queuing limits use the literal string `infinity` for unbounded. An empty limit is read by TORA as 0, which overflows the solver on any output selection. A finite system limit above the source limit is rejected, and lambda at or above mu times servers with both limits infinite has no steady state and is rejected.
+- Transport is balanced only. The writer raises on unbalanced supply and demand. A dummy row or column must be part of the balanced model, as a real destination or source with zero cost.
+- The output screen is one shared form for all modules, with about 50 hidden frames for other modules on it. Controls are located by their automation id, never by group title. Non-optimal LP statuses hide the print and iteration buttons from UI Automation, but they still exist as win32 children and the driver's BM_CLICK fallback reaches them.
+- The Open dialog opens only by clicking the `Scientific Notation (N.NNNNeDD)` label, which is windowless and invisible to UI Automation. The driver clicks it by coordinates derived from the live rect of the lower `Option1` radio, with a proven fallback at (524, 324).
+
+## Verification discipline
+
+- Trust a solve only when its `status` is `optimal` (or the module's equivalent) and the driver's independent validation passed in the run. The validator names the failed check when it does not pass.
+- When a solve fails, report the exact error and the step where it failed. Do not guess a corrected answer, do not re-run with a silently changed input, and do not present a partial print as a result.
+- Keep a baseline control. The Reddy Mikks file at `bridge/test-template.txt` must always solve to z = 21 at Exterior 3, Interior 1.5. If the baseline fails, the environment is broken, not the problem.
+- When testing a new problem shape on Windows, run it through the GitHub Actions proof repo first (private repo `KuroriShizuri/tora-e2e-proof`; its workflows live in that repo, not in this one), with a probe script modeled on `bridge/probe_transport_driver.py`. After every bridge edit, copy the changed file into the proof repo's `bridge/` copy and byte-compare before pushing, or the run silently ships the old code.
+
+## Where to find deeper detail
+
+- `bridge/README.md` is the bridge overview, setup, and verification commands.
+- `bridge/BRIDGE-TEST.md` and `bridge/TEST-EVIDENCE.md` hold the Windows test evidence and the proven results table.
+- The full reverse-engineering notes (the type map, the reader and writer functions, the no-CLI proof, and the format experiments) live in the author's workspace, not in this repo.
+- The per-module format and GUI findings (Transport, Integer, Game, Queuing, Network) live in the author's workspace, not in this repo.
+- `bridge/test-fixtures/` holds seven real TORA print files used by the parser tests.
+- The run log (every proof run, its id, and what it proved or broke) lives in the author's workspace, not in this repo.
