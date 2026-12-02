@@ -1,0 +1,16 @@
+
+
+
+
+
+
+
+
+                      MINIMAL SPANNING TREE -- OUTPUT SUMMARY
+
+        Title: MST 4
+        Updated minimal tree length = 6.00
+         0.     Start at node N1
+         1.     Connect N2 [0.00]  to N1 [0.00]:  Length = 1.00
+         2.     Connect N3 [0.00]  to N2 [0.00]:  Length = 2.00
+         3.     Connect N4 [0.00]  to N1 [0.00]:  Length = 3.00
