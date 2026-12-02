@@ -4,11 +4,14 @@
 > VERIFIED (see below) AND the Windows GUI-driving part TESTED on
 > a GitHub Actions Windows runner with the real TORA.exe: all six
 > modules + Network subtypes proven end-to-end (MCP 9-tool e2e
-> 11/11, run 46802579781, 114 s; local suite 87 tests OK).
+> 11/11, run 46808097517, 62.3 s; local suite 87 tests OK).
 > Speed-fixed driver (2026-12-02): readiness polling + fast win32
-> probes instead of fixed sleeps, and the printer setup collapsed
-> from 6 PowerShell calls into 1 script — e2e total 595 s → 114 s
-> (run 46788960181 → run 46802579781). Nothing here computes a solution itself; every solve
+> probes instead of fixed sleeps, the printer setup collapsed
+> from 6 PowerShell calls into 1 script and then moved to a
+> background warm-up thread, and the file-dialog path went
+> all-win32 (posted Label5 click, win32 ComboBox select; the dead
+> Path A menu attempt was deleted) — e2e total 595 s → 62.3 s
+> (run 46788960181 → run 46808097517). Nothing here computes a solution itself; every solve
 > goes through the real TORA.
 
 ## What this is
@@ -66,18 +69,18 @@ python3 test_tora_problem.py
   driver logs every step and fails loudly with the step name.
 - `parse_print_output` — validated against real TORA print files
   from all modules (fixtures in `test-fixtures/`; 7 prints).
-- End-to-end via the MCP server (run 46802579781, 114 s, 11/11
+- End-to-end via the MCP server (run 46808097517, 62.3 s, 11/11
   checks): LP z=21 (Exterior 3, Interior 1.5); IP z=20 (4, 0);
   Transport cost 60; Game value 2.0; Network MST length 6.0;
   Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667.
-  Per-tool: LP 20.4 s, IP 11.6 s, Transport 9.8 s, Game 10.2 s,
-  Network 9.9 s, Queuing 10.2 s.
+  Per-tool: LP 18.3 s, IP 8.6 s, Transport 8.0 s, Game 8.3 s,
+  Network 8.9 s, Queuing 8.0 s.
 - Driver probes per module also passed on the runner: Network
-  Shortest (Floyd) distance 3.0 route 1-2-3-4 (run 46802601128),
-  Network Max Flow 14.0 (run 46802605121), AMDK Transport
-  Rp1,631,128 matching the journal optimum (run 46802614740,
-  19.6 s), LP generalization 8 cases incl. minimize z=0, SIZE3 z=6,
-  INFEASIBLE, UNBOUNDED (run 46802584245, 127 s total, 9.9–11.3 s/case).
+  Shortest (Floyd) distance 3.0 route 1-2-3-4 (run 46808117079),
+  Network Max Flow 14.0 (run 46808121720), AMDK Transport
+  Rp1,631,128 matching the journal optimum (run 46808129768,
+  16.3 s), LP generalization 8 cases incl. minimize z=0, SIZE3 z=6,
+  INFEASIBLE, UNBOUNDED (run 46808101586, 129 s total, 8.8–10.3 s/case).
 - Full run log: `../OPUS-JAWABAN-MENU.md`.
 
 ## Setup (Windows machine with TORA)
@@ -116,7 +119,7 @@ Windows end-to-end test (cannot run on this Linux VM): see
 preferred, from `../target/arsip-1/`; 2002 fallback from
 `../target/arsip-2/`), runs the Reddy Mikks problem through the real
 GUI, and checks z=21, x1=3, x2=1.5. It has run and passed on GitHub
-Actions Windows runners (MCP-E2E9 run 46802579781) and it runs on
+Actions Windows runners (MCP-E2E9 run 46808097517) and it runs on
 the user's Windows laptop — NOT on InstaBox (Windows box type is
 "Coming soon", verified 2026-12-01 18:49 WIB).
 
