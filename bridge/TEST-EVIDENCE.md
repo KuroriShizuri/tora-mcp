@@ -1,10 +1,13 @@
 # TEST-EVIDENCE — TORA bridge, Linux-verifiable parts
 
-> Date: 2026-12-01 ~18:5x WIB. VM: Linux, Python 3.12.3 (system),
-> venv `../venv` (Python 3.12.3, mcp 2.3.0). No Windows, no TORA
-> on this VM — the Windows end-to-end test is specified in
-> `BRIDGE-TEST.md` (runs on the user's Windows laptop, NOT InstaBox:
-> Windows box type "Coming soon", verified 2026-12-01 18:49 WIB).
+> Date: 2026-12-01 ~18:5x WIB (this file); updated 2026-12-02.
+> VM: Linux, Python 3.12.3 (system), venv `../venv` (Python
+> 3.12.3, mcp 2.3.0). No Windows, no TORA on this VM — the
+> Windows end-to-end tests HAVE since run on GitHub Actions
+> Windows runners with the real TORA (see §7); the procedure is
+> specified in `BRIDGE-TEST.md` (also runs on the user's Windows
+> laptop, NOT InstaBox: Windows box type "Coming soon", verified
+> 2026-12-01 18:49 WIB).
 
 ## 1. Unit tests — `python3 -m unittest test_bridge -v`
 
@@ -31,15 +34,23 @@ OK
 **Result: 14/14 PASS.** (Run 2026-12-01 11:44 UTC, after the
 FastMCP→MCPServer migration and the stderr-log fix.)
 
+Update 2026-12-02: the suite has grown to **87 tests, OK
+(skipped=1)** — `python3 -m unittest discover -s bridge -p
+"test_*.py"` from the extracted laptop kit (test_bridge.py 55 +
+test_parse_output.py 32). The 14-test transcript below is the
+2026-12-01 snapshot of the same suite.
+
 What the suite covers: LP format parse + byte-identical round-trip
 of `test-template.txt` (44 lines, CRLF, quoted fields); fresh build
 line-count formula `8 + 10*nvars + ncons*(nvars+2)` + re-parse;
 validation rejects bad sense / bad constraint sense; CLI `--help`,
 `status --json`, `modules`, `write-lp` byte-identical output,
 `solve-lp` honest `unsupported_platform` refusal on Linux; driver
-`ToraWindowsOnlyError` on Linux; MCP stdio handshake + 4 tools +
+`ToraWindowsOnlyError` on Linux; MCP stdio handshake + 9 tools +
 `tora_status` + `write_lp_file` bytes + `solve_linear_programming`
-honest refusal — all through the real MCP SDK client.
+honest refusal — all through the real MCP SDK client; parser +
+validator checks against 7 real TORA print fixtures
+(`test-fixtures/`).
 
 Earlier standalone run: `python3 test_tora_problem.py` →
 `round-trip: BYTE-IDENTICAL`, `fresh build: OK (48 lines)`,
@@ -72,14 +83,16 @@ $ python3 tora_cli.py solve-lp --file test-template.txt --json
 ## 3. MCP server — stdio handshake (raw JSON-RPC + SDK client)
 
 SDK client (authoritative): `initialize` → `tools/list` returns
-exactly 4 tools — `solve_linear_programming`, `write_lp_file`,
-`list_modules`, `tora_status`; `tora_status` and `write_lp_file`
-calls return correct JSON; `solve_linear_programming` returns
+exactly 9 tools — `solve_linear_programming`,
+`solve_integer_programming`, `solve_transportation`, `solve_game`,
+`solve_network`, `solve_queuing`, `write_lp_file`, `list_modules`,
+`tora_status`; `tora_status` and `write_lp_file` calls return
+correct JSON; `solve_linear_programming` returns
 `unsupported_platform` on Linux. (Covered by the unittest suite.)
 
 Raw JSON-RPC from Bash (paced writes, 0.5–1 s apart):
 
-- `protocolVersion 2025-11-25`: initialize + `tools/list` (4 tools)
+- `protocolVersion 2025-11-25`: initialize + `tools/list` (9 tools)
   + `tools/call tora_status` ALL ANSWERED.
 - `protocolVersion 2024-11-05`: initialize and `tools/list` answered,
   but `tools/call` gets NO response (verified twice, 3 s wait, server
@@ -123,15 +136,30 @@ $ python3 experiments/make_variants.py
 ```
 
 Each variant differs from `test.txt` in exactly one header line
-(`ALL` differs in all four). They are NOT yet run — they need the
-Windows box (see `experiments/EXPERIMENT.md`).
+(`ALL` differs in all four). They HAVE run — on the Windows runner
+(format rounds 1–2, runs 46678761531 + 46684505198) — and resolved
+the LP header: L2/L3/L4 PROVEN INERT, L6=nvars, L7=ncons (see
+`experiments/EXPERIMENT.md` and `tora_problem.py` header comments).
 
-## 7. NOT tested here (needs Windows + real TORA)
+## 7. Windows end-to-end — TESTED (2026-12-02, GitHub Actions runner, real TORA)
 
-- Launching `TORA.exe`, GUI driving (menu clicks, file dialog,
-  ALL ITERATIONS, Output Summary reading).
-- `parse_print_output` against the real print file (probe-2c
-  tora-out.txt: z=21, x1=3.00, x2=1.50, sensitivity clean).
-- End-to-end: `solve-lp` on `test.txt` → z=21, x1=3, x2=1.5.
-- Specified with exact steps + pass criteria in `BRIDGE-TEST.md`
-  and runnable via `test_windows.py` on the user's Windows laptop.
+- Launching `TORA.exe` + GUI driving (menu clicks, file dialog,
+  ALL ITERATIONS, Output Summary reading): PROVEN across all six
+  modules via the driver probes and the MCP e2e.
+- `parse_print_output` against real print files: PROVEN for all
+  modules; 7 real print fixtures in `test-fixtures/`.
+- End-to-end: `solve-lp` on `test.txt` → z=21, x1=3, x2=1.5: PASS
+  (MCP-E2E9 run 46781605568, LP step 87.4 s).
+- Full MCP e2e (run 46781605568, 507.7 s, 11/11 checks): LP z=21.0
+  (87.4 s), IP z=20.0 (85.1 s), Transport cost 60.0 (83.0 s),
+  Game value 2.0 (83.0 s), Network MST length 6.0 (82.0 s),
+  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (85.8 s).
+- Driver probes per module, same runner: Network Shortest (Floyd)
+  distance 3.0, route 1-2-3-4 (run 46783796389); Network Max Flow
+  14.0 (run 46784791378); AMDK Transport Rp1,631,128 matching the
+  journal optimum (Risop round 2, run 46788079624, 132 s).
+- Big-M rule (Risop rounds): M=10,000 works (max real cost 7,333);
+  M=1,000,000 is KNOWN BAD — round 1 (run 46787284464) printed
+  objective 0.000 with all-zero allocations and a scrambled basis,
+  caught in-run by `validate_transport`.
+- Full run log: `../OPUS-JAWABAN-MENU.md`.
