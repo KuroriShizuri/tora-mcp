@@ -196,13 +196,8 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
   solver. The recomputations above only *verify* TORA's answers;
   they never produce them.
 
-## Known limits (honest)
+## Notes
 
-- Shortest Route solves via **Floyd's algorithm**: clicking
-  "Shortest routes" in TORA runs Floyd directly — Dijkstra has no
-  clickable path in TORA's menu (verified by experiment).
-- Max Flow always runs from node N1 to the last node Nn: TORA's
-  Flow output screen offers no source/sink selection.
 - Queuing limits are written as the literal `infinity` when
   unbounded (TORA's file reader accepts it; empty limits are read
   as 0 and overflow the solver).
