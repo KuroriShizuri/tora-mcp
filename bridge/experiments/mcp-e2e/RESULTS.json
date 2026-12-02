@@ -1,0 +1,113 @@
+{
+ "mcp_sdk_version": "unknown",
+ "steps": [
+  {
+   "step": "initialize",
+   "ok": true,
+   "seconds": 2.9,
+   "total_seconds": 3.5
+  },
+  {
+   "step": "tools/list",
+   "ok": true,
+   "tools": [
+    "list_modules",
+    "solve_linear_programming",
+    "tora_status",
+    "write_lp_file"
+   ],
+   "has_all_four": true,
+   "total_seconds": 3.5
+  },
+  {
+   "step": "call/tora_status",
+   "ok": true,
+   "seconds": 0.0,
+   "is_error": false,
+   "payload": {
+    "platform": "linux",
+    "windows": false,
+    "tora_path": null,
+    "tora_found": false,
+    "pywinauto_installed": false,
+    "workdir": "/home/hatch/workspace/custom-connectors/custom.tora/bridge/experiments/mcp-e2e/work",
+    "driver": "unavailable_here",
+    "notes": "GUI driving needs Windows + installed TORA + pywinauto. File writing works on any platform."
+   },
+   "total_seconds": 3.5
+  },
+  {
+   "step": "call/list_modules",
+   "ok": true,
+   "seconds": 0.0,
+   "is_error": false,
+   "payload": {
+    "modules": [
+     {
+      "name": "Linear Programming",
+      "tool": "solve_linear_programming",
+      "status": "ready",
+      "notes": "file format mapped from test.txt (round-trip byte-identical)"
+     },
+     {
+      "name": "Transportation model",
+      "tool": null,
+      "status": "not_mapped",
+      "notes": "file format not yet mapped; needs Ghidra + Windows experiment"
+     },
+     {
+      "name": "Integer programming",
+      "tool": null,
+      "status": "not_mapped",
+      "notes": "file format not yet mapped"
+     },
+     {
+      "name": "Network models",
+      "tool": null,
+      "status": "not_mapped",
+      "notes": "file format not yet mapped"
+     },
+     {
+      "name": "Queuing analysis",
+      "tool": null,
+      "status": "not_mapped",
+      "notes": "file format not yet mapped"
+     },
+     {
+      "name": "Two-person zero-sum game",
+      "tool": null,
+      "status": "not_mapped",
+      "notes": "menu string INPUT GRID - ... TWO-PERSON ZERO-SUM GAME confirmed"
+     }
+    ]
+   },
+   "total_seconds": 3.5
+  },
+  {
+   "step": "call/write_lp_file",
+   "ok": true,
+   "seconds": 0.0,
+   "is_error": false,
+   "payload": {
+    "status": "ok",
+    "problem_file": "/home/hatch/workspace/custom-connectors/custom.tora/bridge/experiments/mcp-e2e/work/mcp-reddy.txt",
+    "lines": 44,
+    "preview": "3000\n5\n2\n1\n\"Reddy Mikks\"\n2\n4\n\"Maximize\"\n\"Exterior\"\n\"Interior\"\n\"\"\n\"\"\n\"5.00\"\n\"4.00\"\n\"\"\n\"\"\n\"6.00\"\n\"4.00\"\n\"        <=\"\n\"24.00\"\n\"1.00\"\n\"2.00\"\n\"        <=\"\n\"6.00\"\n\"-1.00\"\n\"1.00\"\n\"        <=\"\n\"1.00\"\n\"0.00\"\n\"1.00\"\n\"        <=\"\n\"2.00\"\n\"0.00\"\n\"0.00\"\n\"\"\n\"\"\n\"infinity\"\n\"infinity\"\n\"\"\n\"\"\n\"n\"\n\"n\"\n\"\"\n\"\"\n"
+   },
+   "total_seconds": 3.5
+  },
+  {
+   "step": "call/solve_linear_programming",
+   "ok": true,
+   "seconds": 0.0,
+   "is_error": false,
+   "payload": {
+    "status": "unsupported_platform",
+    "error": "TORA.exe is a Windows GUI app; this machine is posix/linux. Problem file written and ready for a Windows run.",
+    "problem_file": "/home/hatch/workspace/custom-connectors/custom.tora/bridge/experiments/mcp-e2e/work/mcp-reddy.txt"
+   },
+   "solution_matches_reddy": false,
+   "total_seconds": 3.5
+  }
+ ]
+}
