@@ -1,0 +1,19 @@
+
+
+        TORA Optimization System, Windows®-version 2.00
+        Copyright © 2000-2007 Hamdy A. Taha.  All Rights Reserved
+        Tuesday, December 01, 2026 23:52
+                          TWO-PERSON ZERO-SUM GAME (LP SOLUTION)
+
+                       B1      B2
+              A1    2.00    5.00
+              A2    1.00    3.00
+
+        Optimal Solution:
+        Value of the game =2.00
+        Player A's mix:
+          A1 =  1.00
+          A2 =  0.00
+        Player B's mix:
+          B1 =  1.00
+          B2 =  0.00
