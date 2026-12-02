@@ -232,6 +232,95 @@ def _win32_descendants(parent_hwnd) -> list:
     return out
 
 
+def _ctypes_menu_command_id(main_hwnd, path):
+    """Walk the live HMENU tree via ctypes user32.
+
+    Returns (cmd_id, reason, level, items): the leaf menu command
+    id for `path` (e.g. ["MainMenu", "Linear Programming",
+    "Select Existing File"]), or (None, reason, level,
+    items-at-the-failed-level) when the walk cannot complete.
+    `reason` is "ok" on success, else one of "ctypes-unavailable",
+    "no-menu", "count-failed", "not-in-menu", "leaf-not-submenu",
+    "no-command-id". Never raises: any ctypes/Windows failure
+    yields (None, reason, level, []).
+
+    The whole walk goes through ctypes because pywin32's
+    win32gui.GetMenuString raises AttributeError on the runner
+    (round-4 log diagnostic), so the win32 menu walk can never
+    match "MainMenu" through pywin32. argtypes are set explicitly:
+    without them ctypes truncates the 64-bit HMENU/HWND values
+    to C int. GetMenuItemID returns UINT, so a submenu item's -1
+    arrives as 0xFFFFFFFF.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.GetMenu.argtypes = [wintypes.HWND]
+        user32.GetMenu.restype = wintypes.HMENU
+        user32.GetMenuItemCount.argtypes = [wintypes.HMENU]
+        user32.GetMenuItemCount.restype = ctypes.c_int
+        user32.GetMenuStringW.argtypes = [
+            wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR,
+            ctypes.c_int, wintypes.UINT]
+        user32.GetMenuStringW.restype = ctypes.c_int
+        user32.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
+        user32.GetSubMenu.restype = wintypes.HMENU
+        user32.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
+        user32.GetMenuItemID.restype = ctypes.c_uint
+    except Exception:
+        return None, "ctypes-unavailable", 0, []
+    MF_BYPOSITION = 0x400
+    try:
+        menu = user32.GetMenu(main_hwnd)
+    except Exception:
+        return None, "no-menu", 0, []
+    if not menu:
+        return None, "no-menu", 0, []
+    cur = menu
+    for level, want in enumerate(path):
+        try:
+            count = user32.GetMenuItemCount(cur)
+        except Exception:
+            return None, "count-failed", level, []
+        if not count or count < 0:
+            return None, "count-failed", level, []
+        items = []
+        matched = None
+        for i in range(count):
+            try:
+                buf = ctypes.create_unicode_buffer(512)
+                n = user32.GetMenuStringW(cur, i, buf, 512, MF_BYPOSITION)
+                text = buf.value if n and n > 0 else ""
+            except Exception:
+                text = ""
+            items.append(text)
+            ntext, nwant = _norm_win32_title(text), want.strip()
+            if ntext == nwant or nwant in ntext:
+                matched = (i, text)
+                break
+        if matched is None:
+            return None, "not-in-menu", level, items
+        i, _text = matched
+        try:
+            sub = user32.GetSubMenu(cur, i)
+        except Exception:
+            sub = None
+        if sub and level < len(path) - 1:
+            cur = sub
+            continue
+        if level < len(path) - 1:
+            return None, "leaf-not-submenu", level, items
+        try:
+            cmd_id = user32.GetMenuItemID(cur, i)
+        except Exception:
+            return None, "no-command-id", level, items
+        if cmd_id in (0, 0xFFFFFFFF):
+            return None, "no-command-id", level, items
+        return cmd_id, "ok", level, items
+    return None, "no-command-id", len(path) - 1, []
+
+
 _PRINTER_READY_CACHE: dict[str, bool] = {}
 
 
@@ -1624,67 +1713,35 @@ class ToraDriver:
         WM_COMMAND with the leaf item's ID -- exactly the message a
         real menu click generates, so TORA's own menu handler runs
         (same class of action as the BM_CLICK fallback: no patch,
-        no injection, no calculation touched). Returns False, and
-        the caller falls back to the UIA menu path, when any level
-        does not match or the Open dialog does not appear within
-        `timeout`. Never raises.
+        no injection, no calculation touched). The walk itself goes
+        through ctypes user32 (_ctypes_menu_command_id): pywin32's
+        GetMenuString raises AttributeError on the runner, so the
+        win32 menu walk can never match through pywin32. PostMessage
+        stays win32gui (proven). Returns False, and the caller falls
+        back to the UIA menu path, when any level does not match or
+        the Open dialog does not appear within `timeout`. Never raises.
         """
         try:
             import win32gui
-            import win32con
         except ImportError:
             return False
         try:
-            menu = win32gui.GetMenu(main_hwnd)
-            if not menu:
-                self.log("WM_COMMAND: main form has no menu")
-                return False
-
-            def _norm(text: str) -> str:
-                return text.replace("&", "").strip()
-
-            cur = menu
-            cmd_id = None
-            for level, want in enumerate(path):
-                count = win32gui.GetMenuItemCount(cur)
-                matched = None
-                for i in range(count):
-                    try:
-                        text = win32gui.GetMenuString(
-                            cur, i, win32con.MF_BYPOSITION)
-                    except Exception:
-                        continue
-                    ntext, nwant = _norm(text), want.strip()
-                    if ntext == nwant or nwant in ntext:
-                        matched = (i, text)
-                        break
-                if matched is None:
-                    items = []
-                    for i in range(count):
-                        try:
-                            items.append(win32gui.GetMenuString(
-                                cur, i, win32con.MF_BYPOSITION))
-                        except Exception as e_item:
-                            items.append(f"<err {type(e_item).__name__}>")
-                    self.log(f"WM_COMMAND: {want!r} not in menu level "
-                             f"{items!r} (path so far: {path})")
-                    return False
-                i, _text = matched
-                sub = win32gui.GetSubMenu(cur, i)
-                if sub and level < len(path) - 1:
-                    cur = sub
-                    continue
-                if level < len(path) - 1:
-                    # A non-final path element must open a submenu;
-                    # a leaf here means the menu tree is shaped
-                    # differently than the UIA path assumed -- do NOT
-                    # post its command, fall back to UIA instead.
-                    self.log(f"WM_COMMAND: {want!r} is a leaf, not a "
-                             "submenu; falling back to UIA menu path")
-                    return False
-                cmd_id = win32gui.GetMenuItemID(cur, i)
-            if cmd_id is None or cmd_id in (0, -1):
-                self.log(f"WM_COMMAND: no command id for path {path}")
+            cmd_id, reason, level, items = _ctypes_menu_command_id(
+                main_hwnd, path)
+            if cmd_id is None:
+                if reason == "no-menu":
+                    self.log("WM_COMMAND: main form has no menu")
+                elif reason == "not-in-menu":
+                    self.log(f"WM_COMMAND: {path[level]!r} not in menu "
+                             f"level {items!r} (path so far: {path})")
+                elif reason == "leaf-not-submenu":
+                    self.log(f"WM_COMMAND: {path[level]!r} is a leaf, not "
+                             "a submenu; falling back to UIA menu path")
+                elif reason == "no-command-id":
+                    self.log(f"WM_COMMAND: no command id for path {path}")
+                else:
+                    self.log(f"WM_COMMAND: menu walk failed ({reason}) "
+                             f"for path {path}")
                 return False
             win32gui.PostMessage(main_hwnd, 0x0111, cmd_id, 0)  # WM_COMMAND
             self.log(f"WM_COMMAND posted id={cmd_id} for "
@@ -2039,8 +2096,13 @@ class ToraDriver:
                 # Fast win32 poll (fix 4): one EnumWindows pass costs
                 # milliseconds, where the old exists(timeout=3) burned
                 # the whole timeout whenever the dialog was absent.
+                # 1.0 s budget (round 5): the dialog appears in ~0.1 s
+                # when the trigger really works (Label5 evidence), so
+                # a 5 s budget burns 5 s on every lying menu_select.
+                # Path B is the fallback anyway, so a false negative
+                # costs nothing -- it just takes the reliable path.
                 if not self._win32_find_top(title_re=".*Open.*",
-                                            timeout=5.0):
+                                            timeout=1.0):
                     self.log("menu path claimed success but no Open dialog; "
                              "falling back to the radio path")
                     opened = False
@@ -2144,6 +2206,19 @@ class ToraDriver:
                         self._wait_form_idle(main, timeout=1.0)
                     except Exception:
                         pass
+                    # Re-resolve the main form BEFORE the radio click:
+                    # the ESC/popup close can replace the form, and a
+                    # stale wrapper makes click_input burn seconds
+                    # re-searching the dead UIA tree (measured ~8 s
+                    # of the 10.7 s Path B radio section in the
+                    # round-5 e2e LP solve). The post-click re-resolve
+                    # below stays as the refresh.
+                    try:
+                        main = app.window(title_re="^TORA ",
+                                          class_name="ThunderRT6FormDC")
+                        main.wait("visible", timeout=3)
+                    except Exception:
+                        pass
                     dialog_found = False
                     for attempt_no, radio_title in (
                             (1, "Option2"),
@@ -2151,16 +2226,35 @@ class ToraDriver:
                         try:
                             radio = main.child_window(title=radio_title,
                                                       control_type="RadioButton")
-                            radio.click_input()
-                            self._wait_form_idle(main)
+                            # Win32 BM_CLICK first for attempt 1
+                            # (Option2): one EnumChildWindows pass,
+                            # where the UIA click_input burned ~10 s
+                            # re-searching the dead tree on a cold run
+                            # (round-5b e2e LP: 13.4 s radio section).
+                            # Falls back to UIA when the rect match
+                            # fails; attempt 2 keeps the UIA click
+                            # (its radio's rect is not documented).
+                            clicked_hwnd = (
+                                self._win32_click_option2(main)
+                                if attempt_no == 1 else None)
+                            if clicked_hwnd is None:
+                                radio.click_input()
+                            # Short budget (see after-module-elect): the
+                            # radio click may replace the main form and
+                            # the thread is busy settling; a full 5 s
+                            # idle-wait burns ~3-4 s here (measured in
+                            # the speed regression). The next step
+                            # re-resolves the form and retries anyway.
+                            self._wait_form_idle(main, timeout=1.0)
                             # Selection check WITHOUT a re-find: the
                             # wrapper used for the click can go stale
                             # (run 13: is_selected raised
                             # ElementNotFoundError on it, burning a
                             # full 5 s resolution). BM_GETCHECK on the
-                            # clicked wrapper's own HWND is instant.
+                            # clicked HWND is instant.
                             try:
-                                radio_hwnd = self._hwnd(radio)
+                                radio_hwnd = (clicked_hwnd
+                                              or self._hwnd(radio))
                                 import win32gui
                                 sel = (bool(win32gui.SendMessage(
                                     radio_hwnd, 0x00F0, 0, 0))
@@ -2628,7 +2722,13 @@ class ToraDriver:
                                        class_name="ThunderRT6FormDC")
                 out_form3.wait("visible", timeout=10)
                 self.log("Queuing: no All Iterations button, skipping")
-            self._wait_form_idle(locals().get("out_form3"))
+            # Short budget (round 5c): on the FIRST solve the output
+            # grid render can keep the UI thread busy and the 5 s
+            # default burns in full (round-5b e2e LP: 13.4 s before
+            # the printer setup even started). The print path below
+            # retries after dismissing dialogs, so settling here is
+            # not load-bearing.
+            self._wait_form_idle(locals().get("out_form3"), timeout=1.0)
             if stop_at_output:
                 # Probe hook: stop here with TORA alive on the output
                 # screen. The caller experiments (print, clipboard)
@@ -2796,6 +2896,61 @@ class ToraDriver:
         _PRINTER_READY_CACHE[txt_path] = True
         self.log(f"file printer {PRINT_PRINTER_NAME} ready -> {txt_path}")
         return txt_path
+
+    def _win32_click_option2(self, main) -> int | None:
+        """BM_CLICK the 'Select Existing File' radio (Option2) via win32.
+
+        Returns the clicked HWND, or None when the radio cannot be
+        found by rect (caller falls back to UIA click_input). Never
+        raises.
+
+        The UIA click_input burned ~10 s re-searching the dead tree
+        on a cold run (round-5b e2e LP: 13.4 s radio section); the
+        win32 path is one EnumChildWindows pass + one message.
+        Option2's rect is L407,T254,R424,B271 in SCREEN coords with
+        the form at L-8,T-8 (DIALOG-TRIGGER.md) -- i.e. relative top
+        262 to the form. Match the visible option button whose rect,
+        relative to the main form, has top nearest 262 (tolerance
+        20 px; the neighbouring radios sit 48+ px away). Relative
+        coords, so it holds wherever the form sits on screen.
+        """
+        try:
+            import win32gui
+        except ImportError:
+            return None
+        try:
+            main_hwnd = self._win32_find_top(
+                title_re="^TORA ", class_name="ThunderRT6FormDC",
+                timeout=0.0) or self._hwnd(main)
+            if not main_hwnd:
+                return None
+            form_rect = win32gui.GetWindowRect(main_hwnd)
+            best = None
+            for (ch, cls, _t) in _win32_descendants(main_hwnd):
+                if cls != "ThunderRT6OptionButton":
+                    continue
+                if not win32gui.IsWindowVisible(ch):
+                    continue
+                try:
+                    r = win32gui.GetWindowRect(ch)
+                except Exception:
+                    continue
+                rel_top = r[1] - form_rect[1]
+                dist = abs(rel_top - 262)
+                if dist <= 20 and (best is None or dist < best[0]):
+                    best = (dist, ch)
+            if best is None:
+                self.log("win32 Option2 lookup: no visible option "
+                         "button near relative top 262; falling back "
+                         "to UIA")
+                return None
+            target = best[1]
+            win32gui.PostMessage(target, 0x00F5, 0, 0)  # BM_CLICK, async
+            self.log(f"win32 Option2 BM_CLICK hwnd={target:#x}")
+            return target
+        except Exception as e:
+            self.log(f"win32 Option2 click failed: {e!r}")
+            return None
 
     def _click_button_win32(self, title: str) -> None:
         """Post BM_CLICK to a button by its exact win32 text.
