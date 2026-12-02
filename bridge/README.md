@@ -4,9 +4,11 @@
 > VERIFIED (see below) AND the Windows GUI-driving part TESTED on
 > a GitHub Actions Windows runner with the real TORA.exe: all six
 > modules + Network subtypes proven end-to-end (MCP 9-tool e2e
-> 11/11, run 46781605568, 507.7 s; local suite 87 tests OK).
-> Nothing here computes a solution itself; every solve goes
-> through the real TORA.
+> 11/11, run 46796880055, 154 s; local suite 87 tests OK).
+> Speed-fixed driver (2026-12-02): readiness polling + fast win32
+> probes instead of fixed sleeps — ~5x faster than the 507.7 s run
+> 46781605568. Nothing here computes a solution itself; every solve
+> goes through the real TORA.
 
 ## What this is
 
@@ -63,16 +65,18 @@ python3 test_tora_problem.py
   driver logs every step and fails loudly with the step name.
 - `parse_print_output` — validated against real TORA print files
   from all modules (fixtures in `test-fixtures/`; 7 prints).
-- End-to-end via the MCP server (run 46781605568, 507.7 s, 11/11
+- End-to-end via the MCP server (run 46796880055, 154 s, 11/11
   checks): LP z=21 (Exterior 3, Interior 1.5); IP z=20 (4, 0);
   Transport cost 60; Game value 2.0; Network MST length 6.0;
   Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667.
-  Per-tool: LP 87.4 s, IP 85.1 s, Transport 83.0 s, Game 83.0 s,
-  Network 82.0 s, Queuing 85.8 s.
+  Per-tool: LP 26.8 s, IP 18.8 s, Transport 17.0 s, Game 18.1 s,
+  Network 13.1 s, Queuing 18.0 s.
 - Driver probes per module also passed on the runner: Network
-  Shortest (Floyd) distance 3.0 route 1-2-3-4 (run 46783796389),
-  Network Max Flow 14.0 (run 46784791378), AMDK Transport
-  Rp1,631,128 matching the journal optimum (run 46788079624).
+  Shortest (Floyd) distance 3.0 route 1-2-3-4 (run 46796900445),
+  Network Max Flow 14.0 (run 46796904150), AMDK Transport
+  Rp1,631,128 matching the journal optimum (run 46796911175),
+  LP generalization 8 cases incl. minimize z=0, SIZE3 z=6,
+  INFEASIBLE, UNBOUNDED (run 46796883473, 20.3–25.0 s/case).
 - Full run log: `../OPUS-JAWABAN-MENU.md`.
 
 ## Setup (Windows machine with TORA)
@@ -111,7 +115,7 @@ Windows end-to-end test (cannot run on this Linux VM): see
 preferred, from `../target/arsip-1/`; 2002 fallback from
 `../target/arsip-2/`), runs the Reddy Mikks problem through the real
 GUI, and checks z=21, x1=3, x2=1.5. It has run and passed on GitHub
-Actions Windows runners (MCP-E2E9 run 46781605568) and it runs on
+Actions Windows runners (MCP-E2E9 run 46796880055) and it runs on
 the user's Windows laptop — NOT on InstaBox (Windows box type is
 "Coming soon", verified 2026-12-01 18:49 WIB).
 
