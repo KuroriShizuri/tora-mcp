@@ -166,6 +166,74 @@ def find_tora(preferred: str | None = None) -> str | None:
 
 PRINT_PRINTER_NAME = "ToraTextOut"
 
+# SPEED (2026-12-02, profiling run 46793719270): one solve took
+# 92.4 s, of which 25.5 s were fixed time.sleep() calls, 28.67 s
+# pywinauto/UIA calls, 18.61 s identifier dumps and 8.78 s printer
+# setup; the bound experiment (sleeps=0 + Timings.fast()) proved
+# the same solve passes at 31.8 s. The driver below therefore
+# polls for the real readiness condition (window visible + enabled
+# + UI thread idle) instead of sleeping blind, keeps dumps behind
+# a debug flag, and caches the printer setup per machine. Every
+# wait still has a timeout and fails loudly -- a wait that never
+# becomes ready raises ToraGuiStepError, never hangs.
+_TORA_DEBUG_DUMPS = os.environ.get("TORA_DEBUG_DUMPS", "").lower() in (
+    "1", "true", "yes", "on")
+
+# Printer-setup cache (fix 3): the printer/port live on the
+# machine, not in the driver, and the MCP server builds a fresh
+# ToraDriver per tool call, so a per-instance flag re-ran the 6
+# PowerShell setup calls on EVERY solve. Module-level, keyed by
+# the txt path; every reuse re-verifies via win32print that
+# ToraTextOut exists, is the default, and points at the same port.
+def _norm_win32_title(text: str) -> str:
+    """Normalize a win32 window text for matching.
+
+    VB6 captions carry '&' accelerator markers that UIA/MSAA strips,
+    so the win32 text '&No' and the UIA title 'No' must compare equal.
+    (Regression fix: the Save? dialog's 'No' button was missed by an
+    exact 'No' match, the dialog stayed open, and every later click
+    failed with the menu blocked.)
+    """
+    return (text or "").replace("&", "").strip()
+
+
+def _win32_descendants(parent_hwnd) -> list:
+    """All descendant windows of parent_hwnd: [(hwnd, class, text)].
+
+    Recursive: EnumChildWindows lists DIRECT children only, and VB6
+    controls often sit inside Frames, so a flat walk misses buttons
+    and radios nested one level down. Returns [] without win32.
+    """
+    try:
+        import win32gui
+    except ImportError:
+        return []
+    out: list = []
+
+    def _cb(hwnd, children):
+        children.append(hwnd)
+        return True
+
+    def _walk(hwnd):
+        children: list = []
+        try:
+            win32gui.EnumChildWindows(hwnd, _cb, children)
+        except Exception:
+            return
+        for child in children:
+            try:
+                out.append((child, win32gui.GetClassName(child),
+                            win32gui.GetWindowText(child)))
+            except Exception:
+                pass
+            _walk(child)
+
+    _walk(parent_hwnd)
+    return out
+
+
+_PRINTER_READY_CACHE: dict[str, bool] = {}
+
 
 def parse_print_output(text: str) -> dict:
     """Parse TORA's print file into a structured solution.
@@ -1170,6 +1238,17 @@ class ToraDriver:
                 "pywinauto is not installed. On the Windows machine: "
                 "pip install pywinauto"
             ) from e
+        # SPEED (fix 1): pywinauto's default Timings add hidden
+        # sleeps after every click/menu/keypress and poll for
+        # windows every 0.5 s; Timings.fast() zeroes the
+        # after-* waits and is part of the bound experiment that
+        # proved 31.8 s (run 46793719270). The driver's own waits
+        # below are explicit readiness polls, not blind sleeps.
+        try:
+            from pywinauto.timings import Timings
+            Timings.fast()
+        except Exception:
+            pass
         return Application
 
     def launch(self, timeout: float = 30.0):
@@ -1260,7 +1339,11 @@ class ToraDriver:
             btn.wait("exists", timeout=5)
             btn.click_input()
             self.log("clicked splash 'Click Here' (UIA)")
-            time.sleep(2.0)
+            # Wait for the REAL menu form (HMENU != 0; the splash
+            # has HMENU 0x0) instead of a blind 2 s sleep.
+            self._wait_for(self._win32_menu_form, timeout=5.0,
+                           label="splash/real-menu-form",
+                           raise_on_timeout=False)
             return
         except Exception as e:
             tried.append(f"UIA: {e!r}")
@@ -1280,7 +1363,9 @@ class ToraDriver:
             except Exception:
                 btn.click()  # BM_CLICK fallback, no coordinates needed
             self.log("clicked splash 'Click Here' (win32)")
-            time.sleep(2.0)
+            self._wait_for(self._win32_menu_form, timeout=5.0,
+                           label="splash/real-menu-form",
+                           raise_on_timeout=False)
             return
         except Exception as e:
             tried.append(f"win32: {e!r}")
@@ -1315,6 +1400,307 @@ class ToraDriver:
         except Exception as e:
             self.log(f"process-window enumeration failed: {e!r}")
 
+    # -- fast readiness primitives (SPEED fixes 1, 4, 5) ---------------
+    # pywinauto's exists(timeout=N) / wait() burn the whole timeout
+    # in one COM call whenever the window is absent, and every
+    # child_window resolution walks the UIA tree of a form with
+    # ~50 hidden frames. The helpers below use raw win32
+    # enumeration instead: one EnumWindows / EnumChildWindows pass
+    # costs milliseconds, so polling at 100 ms is cheap and returns
+    # the moment the condition is true.
+
+    def _hwnd(self, wrapper):
+        """HWND of a pywinauto wrapper (UIA element_info or win32 handle)."""
+        try:
+            h = wrapper.element_info.handle
+            if h:
+                return h
+        except Exception:
+            pass
+        try:
+            return wrapper.handle
+        except Exception:
+            return None
+
+    def _wait_for(self, fn, timeout: float, interval: float = 0.1,
+                  label: str = "condition",
+                  raise_on_timeout: bool = True):
+        """Poll fn() until truthy; return its value, or None / raise on timeout.
+
+        fn() runs immediately, then every `interval` seconds.
+        Exceptions from fn() are swallowed until the deadline (a
+        control that does not exist yet raises on every poll) and
+        reported only if the wait times out.
+        """
+        deadline = time.monotonic() + timeout
+        last_exc: Exception | None = None
+        while True:
+            try:
+                value = fn()
+                if value:
+                    return value
+            except Exception as e:  # noqa: BLE001
+                last_exc = e
+            if time.monotonic() >= deadline:
+                if raise_on_timeout:
+                    raise ToraGuiStepError(
+                        label,
+                        f"not ready after {timeout}s"
+                        + (f": {last_exc!r}" if last_exc is not None
+                           else ""))
+                return None
+            time.sleep(interval)
+
+    def _wait_idle(self, hwnd, timeout: float = 5.0) -> bool:
+        """True when the window's UI thread is pumping messages.
+
+        SendMessageTimeout(WM_NULL, SMTO_ABORTIFHUNG) is the best
+        "idle" signal for a single-threaded VB6 app (Opus §2). The
+        call returns in milliseconds when the thread is pumping;
+        when the thread is hung it takes the full timeout, so the
+        ELAPSED time (not the return value, which is 0 for WM_NULL
+        either way) is the signal. False means "still busy after
+        `timeout`" -- the caller decides whether that is fatal.
+
+        Polling with a 500 ms cap per call: one long SendMessageTimeout
+        blocked the FULL timeout when the thread was busy (measured:
+        5 s burn after ESC with a menu popup open). Short capped
+        probes return the moment the thread is idle and bound the
+        worst case to the budget.
+        """
+        if not hwnd:
+            return False
+        try:
+            import win32gui
+        except ImportError:
+            return False
+        deadline = time.monotonic() + timeout
+        while True:
+            start = time.monotonic()
+            try:
+                win32gui.SendMessageTimeout(hwnd, 0x0000, 0, 0, 0x0002, 500)
+            except Exception:
+                return False
+            if (time.monotonic() - start) < 0.45:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
+    def _wait_form_idle(self, wrapper, timeout: float = 5.0) -> None:
+        """Idle-wait on a wrapper's window; log (never raise) if busy."""
+        hwnd = self._hwnd(wrapper) if wrapper is not None else None
+        if hwnd and not self._wait_idle(hwnd, timeout):
+            self.log(f"form hwnd={hwnd:#x} still busy after {timeout}s; "
+                     "continuing anyway")
+
+    def _poll_uia_exists(self, win, title, control_type,
+                         timeout: float = 3.0, found_index: int = 0) -> bool:
+        """Poll a UIA child until it exists (or timeout); True if found.
+
+        A bounded readiness poll for menu items only UIA can see
+        (VB6 popup items are not win32 windows). Returns False
+        instead of raising -- the caller logs and takes its
+        fallback path, exactly as the old blind sleep + log did.
+        """
+        def probe():
+            try:
+                return win.child_window(
+                    title=title, control_type=control_type,
+                    found_index=found_index).exists(timeout=0)
+            except Exception:
+                return False
+
+        return bool(self._wait_for(probe, timeout, label="uia exists",
+                                   raise_on_timeout=False))
+
+    def _win32_top_windows(self):
+        """[(hwnd, title, class)] visible top-level windows of the TORA pid."""
+        try:
+            import win32gui
+            import win32process
+        except ImportError:
+            return []
+        pid = self.proc.pid if self.proc is not None else None
+        out: list[tuple[int, str, str]] = []
+
+        def cb(hwnd, _):
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return
+                _, wpid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid is not None and wpid != pid:
+                    return
+                out.append((hwnd, win32gui.GetWindowText(hwnd),
+                            win32gui.GetClassName(hwnd)))
+            except Exception:
+                pass
+
+        try:
+            win32gui.EnumWindows(cb, None)
+        except Exception:
+            pass
+        return out
+
+    def _win32_find_top(self, title: str | None = None,
+                        title_re: str | None = None,
+                        class_name: str | None = None,
+                        timeout: float = 0.0,
+                        interval: float = 0.1):
+        """Poll for a top-level TORA window matching; return hwnd or None."""
+        pat = re.compile(title_re) if title_re else None
+
+        def probe():
+            for hwnd, text, cls in self._win32_top_windows():
+                if class_name and cls != class_name:
+                    continue
+                if title is not None and _norm_win32_title(text) != _norm_win32_title(title):
+                    continue
+                if pat is not None and not pat.search(text):
+                    continue
+                return hwnd
+            return None
+
+        return self._wait_for(probe, timeout, interval,
+                              label="win32 top-level window",
+                              raise_on_timeout=False)
+
+    def _win32_find_child(self, parent_hwnd, title: str | None = None,
+                          title_re: str | None = None,
+                          class_name: str | None = None,
+                          timeout: float = 0.0,
+                          interval: float = 0.1):
+        """Poll for a descendant window of parent_hwnd matching; hwnd or None.
+
+        Recursive descent: EnumChildWindows is direct-children only
+        and VB6 controls often sit inside Frames, so a flat walk
+        misses buttons/radios nested one level down. Titles are
+        '&'-normalized (see _norm_win32_title).
+        """
+        pat = re.compile(title_re) if title_re else None
+
+        def probe():
+            for hwnd, cls, text in _win32_descendants(parent_hwnd):
+                if class_name and cls != class_name:
+                    continue
+                if title is not None and _norm_win32_title(text) != _norm_win32_title(title):
+                    continue
+                if pat is not None and not pat.search(text):
+                    continue
+                return hwnd
+            return None
+
+        return self._wait_for(probe, timeout, interval,
+                              label="win32 child window",
+                              raise_on_timeout=False)
+
+    def _win32_menu_form(self):
+        """HWND of the visible TORA form that has a menu, or None.
+
+        The splash form has HMENU 0x0; the real main menu has one.
+        Used to tell the two apart without a blind sleep.
+        """
+        try:
+            import win32gui
+        except ImportError:
+            return None
+        for hwnd, title, cls in self._win32_top_windows():
+            if cls != "ThunderRT6FormDC":
+                continue
+            if not title.startswith("TORA "):
+                continue
+            try:
+                if win32gui.GetMenu(hwnd):
+                    return hwnd
+            except Exception:
+                continue
+        return None
+
+    def _win32_menu_command(self, main_hwnd, path: list[str],
+                            timeout: float = 5.0) -> bool:
+        """Post WM_COMMAND for a menu path; True if the Open dialog appears.
+
+        Walks the live HMENU tree (VB6 builds the whole menu at
+        form load, so no popup needs opening first) and posts
+        WM_COMMAND with the leaf item's ID -- exactly the message a
+        real menu click generates, so TORA's own menu handler runs
+        (same class of action as the BM_CLICK fallback: no patch,
+        no injection, no calculation touched). Returns False, and
+        the caller falls back to the UIA menu path, when any level
+        does not match or the Open dialog does not appear within
+        `timeout`. Never raises.
+        """
+        try:
+            import win32gui
+            import win32con
+        except ImportError:
+            return False
+        try:
+            menu = win32gui.GetMenu(main_hwnd)
+            if not menu:
+                self.log("WM_COMMAND: main form has no menu")
+                return False
+
+            def _norm(text: str) -> str:
+                return text.replace("&", "").strip()
+
+            cur = menu
+            cmd_id = None
+            for level, want in enumerate(path):
+                count = win32gui.GetMenuItemCount(cur)
+                matched = None
+                for i in range(count):
+                    try:
+                        text = win32gui.GetMenuString(
+                            cur, i, win32con.MF_BYPOSITION)
+                    except Exception:
+                        continue
+                    ntext, nwant = _norm(text), want.strip()
+                    if ntext == nwant or nwant in ntext:
+                        matched = (i, text)
+                        break
+                if matched is None:
+                    items = []
+                    for i in range(count):
+                        try:
+                            items.append(win32gui.GetMenuString(
+                                cur, i, win32con.MF_BYPOSITION))
+                        except Exception as e_item:
+                            items.append(f"<err {type(e_item).__name__}>")
+                    self.log(f"WM_COMMAND: {want!r} not in menu level "
+                             f"{items!r} (path so far: {path})")
+                    return False
+                i, _text = matched
+                sub = win32gui.GetSubMenu(cur, i)
+                if sub and level < len(path) - 1:
+                    cur = sub
+                    continue
+                if level < len(path) - 1:
+                    # A non-final path element must open a submenu;
+                    # a leaf here means the menu tree is shaped
+                    # differently than the UIA path assumed -- do NOT
+                    # post its command, fall back to UIA instead.
+                    self.log(f"WM_COMMAND: {want!r} is a leaf, not a "
+                             "submenu; falling back to UIA menu path")
+                    return False
+                cmd_id = win32gui.GetMenuItemID(cur, i)
+            if cmd_id is None or cmd_id in (0, -1):
+                self.log(f"WM_COMMAND: no command id for path {path}")
+                return False
+            win32gui.PostMessage(main_hwnd, 0x0111, cmd_id, 0)  # WM_COMMAND
+            self.log(f"WM_COMMAND posted id={cmd_id} for "
+                     + " -> ".join(path))
+            found = self._win32_find_top(title_re=".*Open.*",
+                                         timeout=timeout)
+            if found:
+                self.log("WM_COMMAND: Open dialog appeared")
+                return True
+            self.log("WM_COMMAND: no Open dialog after "
+                     f"{timeout}s; falling back to UIA menu path")
+            return False
+        except Exception as e:
+            self.log(f"WM_COMMAND attempt failed: {e!r}")
+            return False
+
     def _dump_identifiers(self, win, tag: str) -> None:
         """Write a window's control identifiers to a file + log the head.
 
@@ -1326,7 +1712,17 @@ class ToraDriver:
         carried the files, so dumps were unreachable in runs 1-13) and
         logged (first 8000 chars) so the next failure is diagnosable
         from the log alone. Never raises.
+
+        SPEED (fix 2): the dump itself is the cost -- writing the
+        full tree to a file and then reading it back (the tree can
+        be megabytes, and on stale wrappers the call burns seconds;
+        profiling run 46793719270: 18.61 s of dumps per solve,
+        10.05 s of it FAILED dumps producing no file). Gated behind
+        TORA_DEBUG_DUMPS=1 (default OFF); a failed run that needs
+        diagnosis is re-dispatched with the flag on.
         """
+        if not _TORA_DEBUG_DUMPS:
+            return
         try:
             path = os.path.join(os.path.dirname(self.workdir),
                                 f"dump-{tag}.txt")
@@ -1360,7 +1756,9 @@ class ToraDriver:
             self.log("clicked Algebraic")
         except Exception as e_alg:
             self.log(f"Algebraic click failed: {e_alg!r}")
-        time.sleep(1.0)
+        self._wait_form_idle(grid)
+        self._poll_uia_exists(grid, "Final solution", "MenuItem",
+                              timeout=3.0)
         self._log_process_windows()
         self._dump_identifiers(grid, "after-algebraic")
         # Algebraic submenu: 'Final solution' / 'Iterations'
@@ -1378,7 +1776,7 @@ class ToraDriver:
             clicked_final = True
         except Exception as e_fs:
             self.log(f"Final solution click failed: {e_fs!r}")
-        time.sleep(2.0)
+        self._wait_form_idle(grid)
         self._log_process_windows()
         self._dump_identifiers(grid, "after-final-solution")
         if not clicked_final:
@@ -1390,7 +1788,8 @@ class ToraDriver:
                 self.log("clicked Iterations")
             except Exception as e_it:
                 self.log(f"Iterations click failed: {e_it!r}")
-            time.sleep(1.0)
+            self._poll_uia_exists(grid, "ALL ITERATIONS", "MenuItem",
+                                  timeout=3.0)
             self._dump_identifiers(grid, "after-iterations")
             clicked = None
             for label in ("ALL ITERATIONS", "NEXT ITERATION"):
@@ -1436,7 +1835,7 @@ class ToraDriver:
             self.log("clicked Final solution (Transport)")
         except Exception as e_fs:
             self.log(f"Final solution click failed (Transport): {e_fs!r}")
-        time.sleep(2.0)
+        self._wait_form_idle(grid)
         self._log_process_windows()
         self._dump_identifiers(grid, "after-final-solution")
 
@@ -1466,7 +1865,7 @@ class ToraDriver:
                 clicked = True
             except Exception as e_pop:
                 self.log(f"Shortest routes popup click failed: {e_pop!r}")
-        time.sleep(2.0)
+        self._wait_form_idle(grid)
         self._log_process_windows()
         self._dump_identifiers(grid, "after-shortest-routes")
 
@@ -1486,7 +1885,7 @@ class ToraDriver:
             self.log("clicked LP-based (Game)")
         except Exception as e_lp:
             self.log(f"LP-based click failed (Game): {e_lp!r}")
-        time.sleep(2.0)
+        self._wait_form_idle(grid)
         self._log_process_windows()
         self._dump_identifiers(grid, "after-lp-based")
 
@@ -1501,7 +1900,7 @@ class ToraDriver:
                             to_node: int | None = None) -> dict:
         try:
             main = app.window(title_re=f".*{re.escape(MAIN_MENU_TITLE)}.*")
-            time.sleep(1.0)  # let the menu bar settle after launch
+            self._wait_form_idle(main)  # let the menu bar settle after launch
             # SPLASH: TORA 2006 opens a splash form titled "TORA" with a
             # single "Click Here" button and NO menu; it does NOT close on
             # its own (diag_tora.py, run 46649842259: splash still present
@@ -1542,89 +1941,106 @@ class ToraDriver:
             menu_text = module if module is not None else LP_MENU_TEXT
             opened = False
             menu_errors = []
-            try:
-                main.child_window(title="MainMenu",
-                                  control_type="MenuItem").click_input()
-                self.log("clicked MainMenu")
-                time.sleep(0.5)
-                self._dump_identifiers(main, "after-mainmenu")
-                # Exact title: the regex matched TWO "Linear Programming"
-                # MenuItems in run 10 (ElementAmbiguousError) — the
-                # popup items appear twice in the UIA tree (top-level
-                # Menu + nested Dialog->Menu; trans2 dump proves it
-                # for 'Transportation model' too). found_index=0 picks
-                # the first, the same trick that worked for Algebraic
-                # / Final solution (runs 23-24).
-                main.child_window(title=menu_text,
-                                  control_type="MenuItem",
-                                  found_index=0).click_input()
-                self.log(f"clicked {menu_text} menu (UIA)")
-                time.sleep(0.5)
-                self._dump_identifiers(main, "after-lp")
-                # Submodule (e.g. Network -> "Spanning"): matched by
-                # SUBSTRING, because the exact caption is unknown until
-                # a probe dumps the popup. A failed submodule click is
-                # NOT fatal -- the module may elect directly, and the
-                # election fallback + Path B take over below.
+            # WM_COMMAND first (fix 5): posts the menu click's own
+            # message straight to the form -- no UIA tree walk, no
+            # 5 s resolution when it fails. Falls back to UIA below.
+            main_hwnd = self._hwnd(main)
+            if main_hwnd:
+                cmd_path = ["MainMenu", menu_text]
                 if submodule is not None:
-                    try:
-                        main.child_window(
-                            title_re=f".*{re.escape(submodule)}.*",
-                            control_type="MenuItem",
-                            found_index=0).click_input()
-                        self.log(f"clicked submodule matching "
-                                 f"{submodule!r} (UIA)")
-                        time.sleep(0.5)
-                        self._dump_identifiers(main, "after-submodule")
-                    except Exception as e_sub:
-                        self.log(f"submodule click failed (non-fatal): "
-                                 f"{e_sub!r}")
-                main.child_window(title=SELECT_EXISTING_FILE,
-                                  control_type="MenuItem").click_input()
-                self.log("clicked Select Existing File (UIA)")
-                opened = True
-            except Exception as e_uia:
-                menu_errors.append(f"UIA: {e_uia!r}")
-                self.log(f"UIA menu path failed, trying win32 menu_select: {e_uia!r}")
-                try:
-                    from pywinauto import Application as App32
-                    app32 = App32(backend="win32").connect(
-                        process=self.proc.pid, timeout=10)
-                    main32 = app32.window(title="TORA  ",
-                                          class_name="ThunderRT6FormDC")
-                    main32.wait("visible", timeout=10)
-                    main32.menu_select(
-                        f"MainMenu -> {menu_text} -> {SELECT_EXISTING_FILE}")
-                    self.log(f"win32 menu_select worked: MainMenu -> {menu_text} -> Select Existing File")
+                    cmd_path.append(submodule)
+                cmd_path.append(SELECT_EXISTING_FILE)
+                if self._win32_menu_command(main_hwnd, cmd_path):
+                    self.log("opened the Open dialog via WM_COMMAND: "
+                             + " -> ".join(cmd_path))
                     opened = True
-                except Exception as e32:
-                    menu_errors.append(f"win32: {e32!r}")
-                    self.log(f"win32 menu_select failed: {e32!r}")
-                    if module is not None:
-                        # No keyboard fallback for non-LP modules
-                        # (Alt+L, S is LP-specific); the election
-                        # fallback below + Path B take over.
-                        self.log("no keyboard fallback for non-LP module")
-                    else:
+            if not opened:
+                try:
+                    main.child_window(title="MainMenu",
+                                      control_type="MenuItem").click_input()
+                    self.log("clicked MainMenu")
+                    self._wait_form_idle(main)
+                    self._dump_identifiers(main, "after-mainmenu")
+                    # Exact title: the regex matched TWO "Linear Programming"
+                    # MenuItems in run 10 (ElementAmbiguousError) — the
+                    # popup items appear twice in the UIA tree (top-level
+                    # Menu + nested Dialog->Menu; trans2 dump proves it
+                    # for 'Transportation model' too). found_index=0 picks
+                    # the first, the same trick that worked for Algebraic
+                    # / Final solution (runs 23-24).
+                    main.child_window(title=menu_text,
+                                      control_type="MenuItem",
+                                      found_index=0).click_input()
+                    self.log(f"clicked {menu_text} menu (UIA)")
+                    self._wait_form_idle(main)
+                    self._dump_identifiers(main, "after-lp")
+                    # Submodule (e.g. Network -> "Spanning"): matched by
+                    # SUBSTRING, because the exact caption is unknown until
+                    # a probe dumps the popup. A failed submodule click is
+                    # NOT fatal -- the module may elect directly, and the
+                    # election fallback + Path B take over below.
+                    if submodule is not None:
                         try:
-                            from pywinauto.keyboard import send_keys
-                            main.set_focus()
-                            time.sleep(0.5)
-                            send_keys("%l")
-                            time.sleep(0.5)
-                            send_keys("s")
-                            time.sleep(1.0)
-                            self.log("keyboard fallback Alt+L, S sent")
-                            opened = True
-                        except Exception as e_kb:
-                            menu_errors.append(f"keyboard: {e_kb!r}")
-                            self.log(f"keyboard fallback failed: {e_kb!r}")
+                            main.child_window(
+                                title_re=f".*{re.escape(submodule)}.*",
+                                control_type="MenuItem",
+                                found_index=0).click_input()
+                            self.log(f"clicked submodule matching "
+                                     f"{submodule!r} (UIA)")
+                            self._wait_form_idle(main)
+                            self._dump_identifiers(main, "after-submodule")
+                        except Exception as e_sub:
+                            self.log(f"submodule click failed (non-fatal): "
+                                     f"{e_sub!r}")
+                    main.child_window(title=SELECT_EXISTING_FILE,
+                                      control_type="MenuItem").click_input()
+                    self.log("clicked Select Existing File (UIA)")
+                    opened = True
+                except Exception as e_uia:
+                    menu_errors.append(f"UIA: {e_uia!r}")
+                    self.log(f"UIA menu path failed, trying win32 menu_select: {e_uia!r}")
+                    try:
+                        from pywinauto import Application as App32
+                        app32 = App32(backend="win32").connect(
+                            process=self.proc.pid, timeout=10)
+                        main32 = app32.window(title="TORA  ",
+                                              class_name="ThunderRT6FormDC")
+                        main32.wait("visible", timeout=10)
+                        main32.menu_select(
+                            f"MainMenu -> {menu_text} -> {SELECT_EXISTING_FILE}")
+                        self.log(f"win32 menu_select worked: MainMenu -> {menu_text} -> Select Existing File")
+                        opened = True
+                    except Exception as e32:
+                        menu_errors.append(f"win32: {e32!r}")
+                        self.log(f"win32 menu_select failed: {e32!r}")
+                        if module is not None:
+                            # No keyboard fallback for non-LP modules
+                            # (Alt+L, S is LP-specific); the election
+                            # fallback below + Path B take over.
+                            self.log("no keyboard fallback for non-LP module")
+                        else:
+                            try:
+                                from pywinauto.keyboard import send_keys
+                                main.set_focus()
+                                self._wait_form_idle(main)
+                                send_keys("%l")
+                                self._wait_form_idle(main)
+                                send_keys("s")
+                                self._wait_form_idle(main)
+                                self.log("keyboard fallback Alt+L, S sent")
+                                opened = True
+                            except Exception as e_kb:
+                                menu_errors.append(f"keyboard: {e_kb!r}")
+                                self.log(f"keyboard fallback failed: {e_kb!r}")
             if opened:
                 # Verify the menu path really opened the dialog — win32
                 # menu_select "succeeds" without navigating (run 11: the
                 # popup stayed open). If no dialog, fall back to Path B.
-                time.sleep(1.0)
-                if not app.window(title_re=".*Open.*").exists(timeout=3):
+                # Fast win32 poll (fix 4): one EnumWindows pass costs
+                # milliseconds, where the old exists(timeout=3) burned
+                # the whole timeout whenever the dialog was absent.
+                if not self._win32_find_top(title_re=".*Open.*",
+                                            timeout=5.0):
                     self.log("menu path claimed success but no Open dialog; "
                              "falling back to the radio path")
                     opened = False
@@ -1639,7 +2055,7 @@ class ToraDriver:
                     main.child_window(title="MainMenu",
                                       control_type="MenuItem").click_input()
                     self.log("clicked MainMenu (module election)")
-                    time.sleep(0.5)
+                    self._wait_form_idle(main)
                     elected = False
                     for _attempt in range(2):
                         try:
@@ -1655,14 +2071,14 @@ class ToraDriver:
                             main.child_window(
                                 title="MainMenu",
                                 control_type="MenuItem").click_input()
-                            time.sleep(0.5)
+                            self._wait_form_idle(main)
                     if not elected:
                         raise ToraGuiStepError(
                             "solve/elect-module",
                             f"module item {module!r} not found after "
                             "reopening the MainMenu popup")
                     self.log(f"elected module {module!r}")
-                    time.sleep(0.5)
+                    self._wait_form_idle(main)
                     if submodule is not None:
                         try:
                             main.child_window(
@@ -1671,7 +2087,7 @@ class ToraDriver:
                                 found_index=0).click_input()
                             self.log(f"clicked submodule matching "
                                      f"{submodule!r} (election)")
-                            time.sleep(0.5)
+                            self._wait_form_idle(main)
                             self._dump_identifiers(main, "after-submodule")
                         except Exception as e_sub:
                             self.log(f"submodule click failed (election, "
@@ -1681,7 +2097,12 @@ class ToraDriver:
                         send_keys("{ESC}")
                     except Exception:
                         pass
-                    time.sleep(0.5)
+                    # Short budget: after ESC the popup closes
+                    # asynchronously; a full idle-wait would burn its
+                    # whole budget on a thread that is merely busy
+                    # closing it (measured 5 s). The next click's
+                    # resolution retries anyway.
+                    self._wait_form_idle(main, timeout=1.0)
                     self._dump_identifiers(main, "after-module-elect")
                 except Exception as e_mod:
                     raise ToraGuiStepError(
@@ -1718,7 +2139,9 @@ class ToraDriver:
                     from pywinauto.keyboard import send_keys
                     try:
                         send_keys("{ESC}")
-                        time.sleep(0.5)
+                        # Short budget (see after-module-elect): the popup
+                        # closes asynchronously; do not burn 5 s here.
+                        self._wait_form_idle(main, timeout=1.0)
                     except Exception:
                         pass
                     dialog_found = False
@@ -1729,14 +2152,19 @@ class ToraDriver:
                             radio = main.child_window(title=radio_title,
                                                       control_type="RadioButton")
                             radio.click_input()
-                            time.sleep(0.5)
-                            # Re-find for the check: the wrapper used for
-                            # the click can go stale (run 13: is_selected
-                            # raised ElementNotFoundError on it).
+                            self._wait_form_idle(main)
+                            # Selection check WITHOUT a re-find: the
+                            # wrapper used for the click can go stale
+                            # (run 13: is_selected raised
+                            # ElementNotFoundError on it, burning a
+                            # full 5 s resolution). BM_GETCHECK on the
+                            # clicked wrapper's own HWND is instant.
                             try:
-                                sel = main.child_window(
-                                    title=radio_title,
-                                    control_type="RadioButton").is_selected()
+                                radio_hwnd = self._hwnd(radio)
+                                import win32gui
+                                sel = (bool(win32gui.SendMessage(
+                                    radio_hwnd, 0x00F0, 0, 0))
+                                    if radio_hwnd else "unknown (no hwnd)")
                             except Exception as e:
                                 sel = f"unknown ({e!r})"
                             self.log(f"attempt {attempt_no}: radio '{radio_title}' "
@@ -1746,26 +2174,70 @@ class ToraDriver:
                             continue
                         # Lower "Option1" radio = Scientific Notation;
                         # its label text (Label5) sits to its right.
+                        # Win32 first: EnumChildWindows for the VB6
+                        # option-button class is one fast pass, where
+                        # the old descendants() call walked the whole
+                        # UIA tree. UIA second; known coords last.
+                        # The radio click may REPLACE the main form (a new
+                        # ThunderRT6FormDC hwnd appears; the old `main`
+                        # wrapper goes stale -- measured in the speed
+                        # regression: 0x400c6 -> 0x500c6). Re-resolve the
+                        # CURRENT form first, and walk descendants
+                        # recursively (radios sit inside Frames).
                         try:
-                            opts = main.descendants(title="Option1",
-                                                    control_type="RadioButton")
-                            sci = max(opts, key=lambda w: w.rectangle().top)
-                            r = sci.rectangle()
-                            x = r.right + 100
-                            y = (r.top + r.bottom) // 2
+                            main = app.window(title_re="^TORA ",
+                                              class_name="ThunderRT6FormDC")
+                            main.wait("visible", timeout=3)
+                        except Exception:
+                            pass
+                        try:
+                            main_hwnd_b = self._win32_find_top(
+                                title_re="^TORA ",
+                                class_name="ThunderRT6FormDC", timeout=0.0)
+                            if not main_hwnd_b:
+                                main_hwnd_b = self._hwnd(main)
+                            opt_rects: list[tuple[int, int, int, int]] = []
+                            if main_hwnd_b:
+                                import win32gui
+                                for (ch, cls, _t) in _win32_descendants(
+                                        main_hwnd_b):
+                                    if cls == "ThunderRT6OptionButton":
+                                        try:
+                                            opt_rects.append(
+                                                win32gui.GetWindowRect(ch))
+                                        except Exception:
+                                            pass
+                            if not opt_rects:
+                                raise RuntimeError(
+                                    "no ThunderRT6OptionButton children")
+                            _l, top, right, bottom = max(
+                                opt_rects, key=lambda r: r[1])
+                            x = right + 100
+                            y = (top + bottom) // 2
                         except Exception as e_o:
-                            # Fallback: known rects from DIALOG-TRIGGER.md
-                            # (Scientific radio L407,T318,R424,B331; form
-                            # geometry identical in every run dump).
-                            self.log(f"attempt {attempt_no}: Option1 lookup "
-                                     f"failed ({e_o!r}); using known Label5 "
-                                     "coords (524, 324)")
-                            x, y = 524, 324
+                            self.log(f"attempt {attempt_no}: win32 Option1 "
+                                     f"lookup failed ({e_o!r}); trying UIA")
+                            try:
+                                opts = main.descendants(
+                                    title="Option1",
+                                    control_type="RadioButton")
+                                sci = max(opts,
+                                          key=lambda w: w.rectangle().top)
+                                r = sci.rectangle()
+                                x = r.right + 100
+                                y = (r.top + r.bottom) // 2
+                            except Exception as e_o2:
+                                # Fallback: known rects from DIALOG-TRIGGER.md
+                                # (Scientific radio L407,T318,R424,B331; form
+                                # geometry identical in every run dump).
+                                self.log(f"attempt {attempt_no}: Option1 lookup "
+                                         f"failed ({e_o2!r}); using known Label5 "
+                                         "coords (524, 324)")
+                                x, y = 524, 324
                         from pywinauto import mouse
                         mouse.click(coords=(x, y))
                         self.log(f"attempt {attempt_no}: clicked Label5 at "
                                  f"screen ({x}, {y})")
-                        time.sleep(2.0)
                         self._log_process_windows()
                         self._dump_identifiers(main, f"after-label5-{attempt_no}")
                         try:
@@ -1777,7 +2249,12 @@ class ToraDriver:
                                 self.log(f"after-Label5 screenshot saved: {shot}")
                         except Exception as e:
                             self.log(f"after-Label5 screenshot failed: {e!r}")
-                        if app.window(title_re=".*Open.*").exists(timeout=5):
+                        # Fast win32 poll (fix 4): the old sleep(2.0) +
+                        # exists(timeout=5) burned up to 7 s when the
+                        # dialog never appeared; the poll returns the
+                        # moment it shows (typically ~1 s).
+                        if self._win32_find_top(title_re=".*Open.*",
+                                                timeout=5.0):
                             self.log(f"attempt {attempt_no}: Open dialog appeared")
                             dialog_found = True
                             break
@@ -1805,7 +2282,7 @@ class ToraDriver:
             # appeared in 10 s. Record the actual state first: process
             # windows (a dialog shows up here with its title) +
             # identifiers + screenshot, then wait for the dialog.
-            time.sleep(1.0)
+            self._wait_form_idle(main)
             self._log_process_windows()
             self._dump_identifiers(main, "after-select-file")
             try:
@@ -1841,7 +2318,13 @@ class ToraDriver:
             dlg.child_window(title="Open",
                              control_type="SplitButton").click_input()
             self.log(f"opened file in dialog: {problem_path}")
-            time.sleep(1.0)
+            # Wait for the dialog to CLOSE (the file was accepted)
+            # instead of a blind 1 s sleep.
+            self._wait_for(
+                lambda: self._win32_find_top(title_re=".*Open.*",
+                                             timeout=0.0) is None,
+                timeout=5.0, label="open-dialog/close",
+                raise_on_timeout=False)
             # The input screen IS the 'TORA ' form itself — but its
             # title MUTATES when a file loads: run 17's post-Open
             # process windows show it as 'TORA  <full file path>'
@@ -1882,37 +2365,69 @@ class ToraDriver:
                 raise ToraGuiStepError(
                     "solve/click-solve-menu",
                     f"SOLVE Menu button not clickable: {e_s!r}") from e_s
-            time.sleep(1.0)
+            self._wait_form_idle(grid)
             # Clicking SOLVE Menu first pops a "Save?" dialog ("Do you
             # wish to save data?", Yes/No/Cancel — run 19). It is a
             # CHILD of the input-screen form, not a top-level window:
             # run 20's app.window(title="Save?") timed out while the
-            # dump (taken 1 s later) shows it under the form. So find
-            # it under grid. Answer No (data already matches the file)
-            # and continue to the solve menu.
-            try:
-                save_dlg = grid.child_window(title="Save?",
-                                             control_type="Window")
-                save_dlg.wait("visible", timeout=5)
-                save_dlg.child_window(title="No",
-                                      control_type="Button").click_input()
-                self.log("answered Save? with No")
-                time.sleep(1.0)
-            except Exception as e_save:
-                self.log(f"no Save? dialog under the form: {e_save!r}")
-                # Transport (TRANS-FULL2, run 46693098806) pops the
-                # Save? dialog as a TOP-LEVEL #32770 window, not a
-                # child of the input form. Try that before giving up.
+            # dump (taken 1 s later) shows it under the form. Transport
+            # (TRANS-FULL2, run 46693098806) pops it as a TOP-LEVEL
+            # #32770 window instead. Either way: one fast win32 poll
+            # (fix 4) checks both places on every tick -- the old code
+            # burned up to 5 s + 5 s in UIA waits whenever the dialog
+            # was absent. Answer No (data already matches the file)
+            # with a BM_CLICK on the dialog's own button, and continue
+            # to the solve menu.
+            grid_hwnd = self._hwnd(grid)
+            save_hwnd = None
+            if grid_hwnd:
+                save_hwnd = self._wait_for(
+                    lambda: (self._win32_find_child(grid_hwnd,
+                                                    title="Save?",
+                                                    timeout=0.0)
+                             or self._win32_find_top(title="Save?",
+                                                     class_name="#32770",
+                                                     timeout=0.0)),
+                    timeout=3.0, label="save-dialog",
+                    raise_on_timeout=False)
+            if save_hwnd:
+                answered = False
                 try:
-                    top_save = app.window(class_name="#32770",
-                                          title="Save?")
-                    top_save.wait("visible", timeout=5)
-                    top_save.child_window(title="No",
-                                          control_type="Button").click_input()
-                    self.log("answered top-level Save? with No")
-                    time.sleep(1.0)
-                except Exception as e_save2:
-                    self.log(f"no top-level Save? either: {e_save2!r}")
+                    import win32gui
+                    no_hwnd = self._win32_find_child(save_hwnd, title="No",
+                                                     timeout=2.0)
+                    if no_hwnd:
+                        win32gui.PostMessage(no_hwnd, 0x00F5, 0, 0)
+                        self.log("answered Save? with No (win32 BM_CLICK)")
+                        answered = True
+                except Exception as e_save:
+                    self.log(f"Save? win32 answer failed: {e_save!r}")
+                if not answered:
+                    # Win32 missed the button (nested in a Frame, or a
+                    # caption UIA strips); the UIA click is proven
+                    # (run 19). Child of the form first, top-level
+                    # #32770 second -- same two places as the poll.
+                    try:
+                        dlg = None
+                        try:
+                            dlg = grid.child_window(title="Save?",
+                                                    control_type="Window")
+                            dlg.wait("visible", timeout=2)
+                        except Exception:
+                            dlg = app.window(class_name="#32770",
+                                           title="Save?")
+                            dlg.wait("visible", timeout=2)
+                        dlg.child_window(title="No",
+                                         control_type="Button").click_input()
+                        self.log("answered Save? with No (UIA fallback)")
+                        answered = True
+                    except Exception as e_uia:
+                        self.log("Save? dialog found but no 'No' button "
+                                 f"(win32 + UIA failed: {type(e_uia).__name__})")
+                if answered:
+                    self._wait_form_idle(grid)
+            else:
+                self.log("no Save? dialog appeared")
             self._dump_identifiers(grid, "after-solve-menu")
             # The SOLVE menu's items are: SOLVE/MODIFY (header),
             # 'Solve Problem', 'View/Modify Input Data', 'MAIN Menu',
@@ -1925,7 +2440,7 @@ class ToraDriver:
                 self.log("clicked Solve Problem")
             except Exception as e_sp:
                 self.log(f"Solve Problem click failed: {e_sp!r}")
-            time.sleep(1.0)
+            self._wait_form_idle(grid)
             self._log_process_windows()
             self._dump_identifiers(grid, "after-solve-problem")
             # solve_mode "ip": NO Algebraic/Final solution/
@@ -1934,7 +2449,7 @@ class ToraDriver:
             # so skip straight to the output screen below.
             if solve_mode == "ip":
                 self.log("IP solve mode: skipping Algebraic/Final solution")
-                time.sleep(2.0)
+                self._wait_form_idle(grid)
                 self._log_process_windows()
                 self._dump_identifiers(grid, "after-solve-problem-ip")
             elif solve_mode == "transport":
@@ -1949,7 +2464,7 @@ class ToraDriver:
                 # routes' after Solve Problem); Max Flow has its own
                 # solve_mode="flow" (no submenu either).
                 self.log("Network (MST) solve mode: no submenu")
-                time.sleep(2.0)
+                self._wait_form_idle(grid)
                 self._log_process_windows()
                 self._dump_identifiers(grid, "after-solve-problem-net")
             elif solve_mode == "shortest":
@@ -1960,7 +2475,7 @@ class ToraDriver:
                 # Problem" (NETWORK-FLOW-SOLVE4, run 46783803452),
                 # no submenu.
                 self.log("Network (Max Flow) solve mode: no submenu")
-                time.sleep(2.0)
+                self._wait_form_idle(grid)
                 self._log_process_windows()
                 self._dump_identifiers(grid, "after-solve-problem-flow")
             elif solve_mode == "queuing":
@@ -1968,7 +2483,7 @@ class ToraDriver:
                 # solver directly -- the popup holds only "Solve
                 # Problem" (QUEUE-SOLVE, run 46770986537), no submenu.
                 self.log("Queuing solve mode: no submenu")
-                time.sleep(2.0)
+                self._wait_form_idle(grid)
                 self._log_process_windows()
                 self._dump_identifiers(grid, "after-solve-problem-queue")
             else:
@@ -1988,7 +2503,7 @@ class ToraDriver:
                     self.log("clicked Go To Output Screen")
                 except Exception as e_go:
                     self.log(f"Go To Output Screen click failed: {e_go!r}")
-            time.sleep(2.0)
+            self._wait_form_idle(locals().get("out_form"))
             self._log_process_windows()
             try:
                 out_form2 = app.window(title_re="^TORA ",
@@ -1996,7 +2511,7 @@ class ToraDriver:
                 self._dump_identifiers(out_form2, "after-go-output-click")
             except Exception as e_d:
                 self.log(f"after-go-output dump failed: {e_d!r}")
-            time.sleep(2.0)
+            self._wait_form_idle(locals().get("out_form2"))
             # IP output screen: a 'Select Output Option' ComboBox must
             # be picked before the B&B summary appears (IP-OUTPUT2,
             # run 46695408217: "Automated B&B" -> print file holds the
@@ -2014,7 +2529,7 @@ class ToraDriver:
                     self.log("selected Automated B&B output option")
                 except Exception as e_cb:
                     self.log(f"IP output-option select failed: {e_cb!r}")
-                time.sleep(2.0)
+                self._wait_form_idle(locals().get("out_form_ip"))
             # Queuing output screen: the SAME auto_id-15 ComboBox
             # must be picked before the scenario summary appears
             # (QUEUE-SOLVE round 1: unselected "?" prints zeros).
@@ -2035,7 +2550,7 @@ class ToraDriver:
                     raise ToraGuiStepError(
                         "solve/select-output-option",
                         f"Queuing output-option select failed: {e_cb!r}")
-                time.sleep(2.0)
+                self._wait_form_idle(locals().get("out_form_q"))
             # Shortest Route output screen: two ComboBoxes pick the
             # endpoints -- From (auto_id 13, parent "From node")
             # and To (auto_id 11, parent "To node") -- both start
@@ -2067,7 +2582,7 @@ class ToraDriver:
                     raise ToraGuiStepError(
                         "solve/select-from-to",
                         f"Shortest From/To select failed: {e_cb!r}")
-                time.sleep(2.0)
+                self._wait_form_idle(locals().get("out_form_s"))
             # Max Flow output screen: the SAME auto_id-15 ComboBox
             # must be picked before the flow summary appears
             # (NETWORK-FLOW-SOLVE4, run 46783803452: its items are
@@ -2089,7 +2604,7 @@ class ToraDriver:
                     raise ToraGuiStepError(
                         "solve/select-output-option",
                         f"Flow output-option select failed: {e_cb!r}")
-                time.sleep(2.0)
+                self._wait_form_idle(locals().get("out_form_f"))
             # The output screen IS the 'TORA <path>' form (run 26):
             # no separate window titled OUTPUT SUMMARY exists. Its
             # buttons are 'Next Iteration' / 'All Iterations' /
@@ -2113,7 +2628,7 @@ class ToraDriver:
                                        class_name="ThunderRT6FormDC")
                 out_form3.wait("visible", timeout=10)
                 self.log("Queuing: no All Iterations button, skipping")
-            time.sleep(2.0)
+            self._wait_form_idle(locals().get("out_form3"))
             if stop_at_output:
                 # Probe hook: stop here with TORA alive on the output
                 # screen. The caller experiments (print, clipboard)
@@ -2201,16 +2716,49 @@ class ToraDriver:
         except Exception as e:
             raise ToraGuiStepError("solve-lp", repr(e)) from e
 
+    def _printer_ready_fast(self, txt_path: str) -> bool:
+        """True when ToraTextOut already exists, is the default, and
+        points at txt_path -- checked via win32print, no subprocess.
+
+        One GetDefaultPrinter + one GetPrinter call: milliseconds,
+        where the full PowerShell setup costs ~8.8 s (6 subprocess
+        spawns). False whenever win32print is unavailable or the
+        check fails -- the caller then runs the full setup.
+        """
+        try:
+            import win32print
+        except ImportError:
+            return False
+        try:
+            if win32print.GetDefaultPrinter() != PRINT_PRINTER_NAME:
+                return False
+            handle = win32print.OpenPrinter(PRINT_PRINTER_NAME)
+            try:
+                info = win32print.GetPrinter(handle, 2)
+            finally:
+                win32print.ClosePrinter(handle)
+            return info.get("pPortName") == txt_path
+        except Exception:
+            return False
+
     def _setup_file_printer(self) -> str:
         """Install a Generic / Text Only printer to a file port and
         make it the default, so TORA's "Write to Printer" writes the
         OUTPUT SUMMARY to a text file instead of erroring (probe 1:
         Run-time error 482 with no working default printer; probe 2:
         file created, no error, once the file printer was default).
-        Idempotent per driver instance; returns the txt path.
+        Cached per machine (fix 3): the printer/port live on the
+        machine, not in the driver, and the MCP server builds a
+        fresh driver per tool call -- a per-instance flag re-ran
+        the 6 PowerShell calls on EVERY solve. The module-level
+        cache is keyed by txt path and every reuse re-verifies via
+        win32print; a changed workdir or a deleted printer falls
+        back to the full setup. Returns the txt path.
         """
         txt_path = os.path.join(self.workdir, "tora-out.txt")
-        if self._file_printer_ready:
+        if _PRINTER_READY_CACHE.get(txt_path) and \
+                self._printer_ready_fast(txt_path):
+            self._file_printer_ready = True
             return txt_path
 
         def ps(script: str):
@@ -2245,6 +2793,7 @@ class ToraDriver:
                 "solve/setup-file-printer",
                 f"could not set {PRINT_PRINTER_NAME} as default: {out2!r}")
         self._file_printer_ready = True
+        _PRINTER_READY_CACHE[txt_path] = True
         self.log(f"file printer {PRINT_PRINTER_NAME} ready -> {txt_path}")
         return txt_path
 
@@ -2365,23 +2914,31 @@ class ToraDriver:
             self.log(f"dismissed modal dialog(s): {dismissed}")
         return dismissed
 
-    def _read_print_output(self, out_form) -> str:
-        """Click "Write to Printer" and read the file TORA prints.
+    def _click_print_and_wait(self, out_form,
+                              timeout: float = 30.0) -> str | None:
+        """One print attempt: click Write to Printer, then poll for
+        the print file OR an error dialog, whichever comes first.
 
-        The file printer (see _setup_file_printer) must be the
-        default first. A stale txt is deleted before the click so a
-        leftover can never be mistaken for a fresh result. A copy is
-        saved next to the screenshot for the evidence artifact.
-        Raises ToraGuiStepError on any failure — never returns a
-        guessed or partial solution.
+        Returns the decoded print text, or None when no file
+        appeared and no error dialog showed (the caller retries
+        once, then fails loudly). The old code slept a fixed 3.0 s
+        after the click and then waited out a 3 s exists() for the
+        error dialog; the poll below returns the moment the file
+        is stable (~1 s of spooling, measured) and costs ~ms per
+        tick when nothing has happened yet. A stale txt is deleted
+        before the click so a leftover can never be mistaken for a
+        fresh result. Raises ToraGuiStepError on an error dialog
+        (its text is read first -- QUEUE-SOLVE3 proved the same
+        vbTora98 child can carry a DIFFERENT error, "Run-time
+        error '6': Overflow", not just printer error 482) or when
+        the button itself is not clickable.
         """
-        txt_path = self._setup_file_printer()
+        txt_path = os.path.join(self.workdir, "tora-out.txt")
         if os.path.exists(txt_path):
             os.remove(txt_path)
         # Modal informational dialogs (Network 'Optimum') block the
         # output screen's buttons while open -- dismiss first.
         self._dismiss_modal_dialogs()
-        time.sleep(0.5)
         try:
             out_form.child_window(title="Write to Printer",
                                   control_type="Button").click_input()
@@ -2405,39 +2962,82 @@ class ToraDriver:
                     "solve/print-to-file",
                     f"Write to Printer button not clickable: UIA "
                     f"{e_uia!r}, win32 {e_win!r}") from e_win
-        time.sleep(3.0)
-        # Error dialog? (probe 1: VB6 "Run-time error '482'" when no
-        # working default printer existed.) Dismiss and fail loudly.
-        # The dialog is a CHILD of the TORA form (title vbTora98),
-        # not a top-level window. Read its text first: QUEUE-SOLVE3
-        # proved the same vbTora98 child can carry a DIFFERENT error
-        # ("Run-time error '6': Overflow" when the scenario was
-        # selected) -- the old code mislabeled every such dialog
-        # as a printer error.
-        try:
-            err = out_form.child_window(title="vbTora98")
-            err.wait("exists", timeout=3)
-            err_text = ""
-            try:
-                texts = [t for t in err.texts() if t]
-                err_text = " | ".join(texts)
-            except Exception:
-                pass
-            try:
-                err.child_window(title="OK",
-                                 control_type="Button").click_input()
-            except Exception:
-                pass
-            raise ToraGuiStepError(
-                "solve/print-to-file",
-                f"TORA showed an error dialog (vbTora98): {err_text!r} "
-                f"-- if it says Run-time error '482' the default "
-                f"printer is not a working file printer")
-        except ToraGuiStepError:
-            raise
-        except Exception:
-            pass  # no error dialog — the expected case
-        if not os.path.exists(txt_path):
+        form_hwnd = self._hwnd(out_form)
+        deadline = time.monotonic() + timeout
+        last_size = -1
+        stable_since: float | None = None
+        while True:
+            # Error dialog? (child vbTora98 of the output form --
+            # fast win32 pass; the old UIA exists(timeout=3) burned
+            # the whole 3 s whenever there was no dialog, which is
+            # the expected case.)
+            err_hwnd = None
+            if form_hwnd:
+                err_hwnd = self._win32_find_child(form_hwnd,
+                                                  title="vbTora98",
+                                                  timeout=0.0)
+            else:
+                try:
+                    if out_form.child_window(
+                            title="vbTora98").exists(timeout=0):
+                        err_hwnd = True
+                except Exception:
+                    err_hwnd = None
+            if err_hwnd is not None:
+                err_text = ""
+                try:
+                    err = out_form.child_window(title="vbTora98")
+                    texts = [t for t in err.texts() if t]
+                    err_text = " | ".join(texts)
+                except Exception:
+                    pass
+                try:
+                    err.child_window(title="OK",
+                                     control_type="Button").click_input()
+                except Exception:
+                    pass
+                raise ToraGuiStepError(
+                    "solve/print-to-file",
+                    f"TORA showed an error dialog (vbTora98): {err_text!r} "
+                    f"-- if it says Run-time error '482' the default "
+                    f"printer is not a working file printer")
+            # Print file stable? (non-empty, size unchanged 300 ms,
+            # and openable -- the file appears before the spooler
+            # finishes writing it, so size alone is not enough.)
+            if os.path.exists(txt_path):
+                size = os.path.getsize(txt_path)
+                if size > 0 and size == last_size:
+                    if stable_since is None:
+                        stable_since = time.monotonic()
+                    elif time.monotonic() - stable_since >= 0.3:
+                        try:
+                            with open(txt_path, "rb") as f:
+                                raw = f.read()
+                        except OSError:
+                            pass
+                        else:
+                            if not raw.strip():
+                                raise ToraGuiStepError(
+                                    "solve/print-to-file",
+                                    f"print file at {txt_path} is empty")
+                            return raw.decode("cp1252", errors="replace")
+                else:
+                    last_size = size
+                    stable_since = None
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.1)
+
+    def _read_print_output(self, out_form) -> str:
+        """Click "Write to Printer" and read the file TORA prints.
+
+        The file printer (see _setup_file_printer) must be the
+        default first. Raises ToraGuiStepError on any failure —
+        never returns a guessed or partial solution.
+        """
+        txt_path = self._setup_file_printer()
+        text = self._click_print_and_wait(out_form)
+        if text is None:
             # The click may have landed while a modal dialog (Network
             # 'Optimum') was still appearing -- dismiss and retry
             # once before failing loudly (NET-SOLVE round 2: the
@@ -2445,29 +3045,11 @@ class ToraDriver:
             self.log("no print file after first click; dismissing "
                      "modal dialogs and retrying Write to Printer")
             self._dismiss_modal_dialogs()
-            time.sleep(0.5)
-            try:
-                out_form.child_window(title="Write to Printer",
-                                      control_type="Button").click_input()
-                self.log("retried Write to Printer (UIA)")
-            except Exception:
-                try:
-                    self._click_print_button_win32()
-                    self.log("retried Write to Printer (win32)")
-                except Exception:
-                    pass
-            time.sleep(3.0)
-        if not os.path.exists(txt_path):
+            text = self._click_print_and_wait(out_form)
+        if text is None:
             raise ToraGuiStepError(
                 "solve/print-to-file",
                 f"Write to Printer produced no file at {txt_path}")
-        with open(txt_path, "rb") as f:
-            raw = f.read()
-        if not raw.strip():
-            raise ToraGuiStepError(
-                "solve/print-to-file",
-                f"print file at {txt_path} is empty")
-        text = raw.decode("cp1252", errors="replace")
         # Evidence copy next to the screenshot (bridge/, not the
         # hidden .win-test dir — the artifact upload skips dot-dirs).
         try:
