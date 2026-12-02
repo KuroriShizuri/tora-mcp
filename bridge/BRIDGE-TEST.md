@@ -1,12 +1,15 @@
 # BRIDGE-TEST — end-to-end Windows test (the one test that cannot run on the Linux VM)
 
-> Status: SPEC READY, NOT YET RUN. This file is the exact procedure
-> for the first Windows run — on the USER'S WINDOWS LAPTOP.
+> Status: RUN AND PASSING on GitHub Actions Windows runners
+> (MCP-E2E9 run 46781605568, 11/11 checks; driver probes per
+> module — see README.md "Verified on Windows"). This file is the
+> exact procedure; it also runs on the USER'S WINDOWS LAPTOP (kit
+> sent 2026-12-02; result pending).
 > (Checked 2026-12-01 18:49 WIB: InstaBox cannot host it — the
 > "Windows" box type is "Coming soon" and cannot be selected, so
 > there is no InstaBox Windows box for this test. The user's laptop,
-> where TORA already runs, is the only place.) Whoever runs it only
-> has to follow the steps; the pass criteria are unambiguous.
+> where TORA already runs, is the other place.) Whoever runs it
+> only has to follow the steps; the pass criteria are unambiguous.
 
 ## Pass criteria (all must hold)
 
@@ -134,10 +137,12 @@ old 2024-11-05 this server answers initialize/tools/list but silently
 drops tools/call; verified on Linux 2026-12-01.)
 
 Expected: an initialize result naming the server `tora`, then a
-tools/list result with 4 tools: `solve_linear_programming`,
-`write_lp_file`, `list_modules`, `tora_status`. (A proper MCP
-client — Claude Code CLI, Codex CLI, Pi, OpenCode — does this
-handshake itself; see `configs/agent-cli-configs.md`.)
+tools/list result with 9 tools: `solve_linear_programming`,
+`solve_integer_programming`, `solve_transportation`, `solve_game`,
+`solve_network`, `solve_queuing`, `write_lp_file`, `list_modules`,
+`tora_status`. (A proper MCP client — Claude Code CLI, Codex CLI,
+Pi, OpenCode — does this handshake itself; see
+`configs/agent-cli-configs.md`.)
 
 ## Step 6 — Report back
 
@@ -161,7 +166,12 @@ Send back to the parent agent:
 
 ## What this test does NOT prove
 
-- Other modules (Transportation, Integer, Network, Queuing, Game):
-  their file formats are not mapped yet; the bridge only exposes LP.
-- The black-box header experiment (`experiments/`): separate run,
-  same Windows box, see `experiments/EXPERIMENT.md`.
+- CPM/PERT (type 8): not built — no tool, no driver path.
+- Network Shortest is Floyd-only: Dijkstra has no reachable click
+  path (proven 2026-12-02, run 46783388977).
+- The black-box header experiments have run on the runner and
+  resolved the LP header (L2/L3/L4 inert, L6=nvars, L7=ncons;
+  runs 46678761531 + 46684505198); see `experiments/EXPERIMENT.md`.
+  Everything else — all six modules + Network subtypes — is
+  proven via the driver probes and the MCP e2e (see README.md
+  "Verified on Windows" + `../OPUS-JAWABAN-MENU.md`).
