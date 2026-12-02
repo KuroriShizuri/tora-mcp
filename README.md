@@ -71,7 +71,13 @@ recomputation:
   `solve_integer_programming`, `solve_linear_programming`,
   `solve_network`, `solve_queuing`, `solve_transportation`,
   `tora_status`, `write_lp_file`) — every solve returning the
-  correct, validated answer.
+  correct, validated answer. Latest run 46808097517 finished in
+  **62.3 seconds total**, about **8–18 seconds per solve**
+  (LP slowest at 18.3 s, Transport fastest at 8.0 s).
+- Real-world case: a 3-source × 11-destination AMDK distribution
+  problem from a published journal (10,275 dus, dummy column,
+  Big-M 10,000) solved to the journal optimum **Rp1,631,128**,
+  with allocations matching the journal's Table 3.2 exactly.
 
 ## Requirements
 
