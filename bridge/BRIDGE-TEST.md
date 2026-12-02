@@ -115,7 +115,9 @@ from structured data → compares the file byte-for-byte with
 parses the Output Summary → checks z=21, x1=3, x2=1.5 → writes
 `test_windows_result.json` and prints `PASS` or `FAIL`.
 
-Expected runtime: under 2 minutes (mostly TORA startup + GUI waits).
+Expected runtime: under 1 minute (a solve takes ~13–27 s after the
+2026-12-02 speed fix: readiness polling + fast win32 probes
+instead of fixed sleeps).
 
 ## Step 5 — Also run the MCP check (optional, 1 minute)
 
