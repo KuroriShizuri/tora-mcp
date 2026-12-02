@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.win-test/
+tora-out.txt
+tora-output-print.txt
+*.zip
+.venv/
+bridge/experiments/*/RESULTS.json
