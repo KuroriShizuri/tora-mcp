@@ -149,15 +149,22 @@ the LP header: L2/L3/L4 PROVEN INERT, L6=nvars, L7=ncons (see
 - `parse_print_output` against real print files: PROVEN for all
   modules; 7 real print fixtures in `test-fixtures/`.
 - End-to-end: `solve-lp` on `test.txt` → z=21, x1=3, x2=1.5: PASS
-  (MCP-E2E9 run 46781605568, LP step 87.4 s).
-- Full MCP e2e (run 46781605568, 507.7 s, 11/11 checks): LP z=21.0
-  (87.4 s), IP z=20.0 (85.1 s), Transport cost 60.0 (83.0 s),
-  Game value 2.0 (83.0 s), Network MST length 6.0 (82.0 s),
-  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (85.8 s).
+  (MCP-E2E9 run 46796880055, LP step 26.8 s).
+- Full MCP e2e (run 46796880055, 154 s, 11/11 checks): LP z=21.0
+  (26.8 s), IP z=20.0 (18.8 s), Transport cost 60.0 (17.0 s),
+  Game value 2.0 (18.1 s), Network MST length 6.0 (13.1 s),
+  Queuing M/M/1 Ls 2.0, Lq 1.33333, Ws 1.0, Wq 0.66667 (18.0 s).
+  Speed-fixed driver: previous e2e run 46781605568 took 507.7 s
+  (LP 87.4 s, IP 85.1 s, Transport 83.0 s, Game 83.0 s,
+  Network 82.0 s, Queuing 85.8 s) — ~5x faster after readiness
+  polling + fast win32 probes replaced fixed sleeps.
 - Driver probes per module, same runner: Network Shortest (Floyd)
-  distance 3.0, route 1-2-3-4 (run 46783796389); Network Max Flow
-  14.0 (run 46784791378); AMDK Transport Rp1,631,128 matching the
-  journal optimum (Risop round 2, run 46788079624, 132 s).
+  distance 3.0, route 1-2-3-4 (run 46796900445, 32.3 s); Network Max
+  Flow 14.0 (run 46796904150, 37.7 s); AMDK Transport Rp1,631,128
+  matching the journal optimum (run 46796911175, 32.0 s; Risop
+  round 2 was run 46788079624, 132 s). LP generalization 8 cases
+  incl. minimize z=0, SIZE3 z=6, INFEASIBLE, UNBOUNDED
+  (run 46796883473, 20.3–25.0 s/case).
 - Big-M rule (Risop rounds): M=10,000 works (max real cost 7,333);
   M=1,000,000 is KNOWN BAD — round 1 (run 46787284464) printed
   objective 0.000 with all-zero allocations and a scrambled basis,
