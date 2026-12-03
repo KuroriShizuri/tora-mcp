@@ -18,6 +18,13 @@ solve tool with a KNOWN problem through the REAL TORA:
 PASS = every check passes. Each check records its outcome in
 RESULTS.json and a failure never aborts the remaining checks.
 
+The six solve calls use the server default (silent=true): the
+hidden-desktop worker (E3) + P2, so the probe also proves the
+silent wiring end-to-end through a real MCP client — per-tool
+steals/flash land in the manifest's "Silent evidence" section.
+One extra call repeats solve_linear_programming with
+silent=false to prove the visible fallback still works.
+
 The earlier probe (probe_mcp_e2e.py, run 46691212062) proved the
 4-tool server this way; this one re-runs the e2e against the
 current 9-tool server.
@@ -221,24 +228,33 @@ async def run(tora_path: str | None) -> list[dict]:
                               "ok": names == EXPECTED_TOOLS,
                               "tools": names,
                               "has_all_nine": names == EXPECTED_TOOLS})
-                for name, args, timeout in [
-                        ("tora_status", {}, 60),
-                        ("list_modules", {}, 60),
-                        ("write_lp_file",
+                # (label, tool, args, timeout). The six solve calls use
+                # the server default (silent=true); the last call
+                # proves the visible fallback still works (silent=false).
+                for label, name, args, timeout in [
+                        ("tora_status", "tora_status", {}, 60),
+                        ("list_modules", "list_modules", {}, 60),
+                        ("write_lp_file", "write_lp_file",
                          dict(REDDY, filename="mcp-reddy.txt"), 60),
                         ("solve_linear_programming",
+                         "solve_linear_programming",
                          dict(REDDY, filename="mcp-reddy.txt"), 300),
                         ("solve_integer_programming",
+                         "solve_integer_programming",
                          dict(REDDY_IP, filename="mcp-reddy-ip.txt"),
                          300),
-                        ("solve_transportation",
+                        ("solve_transportation", "solve_transportation",
                          dict(TRANS_2X2, filename="mcp-trans.txt"), 300),
-                        ("solve_game",
+                        ("solve_game", "solve_game",
                          dict(GAME_SADDLE, filename="mcp-game.txt"), 300),
-                        ("solve_network",
+                        ("solve_network", "solve_network",
                          dict(MST_4, filename="mcp-net.txt"), 300),
-                        ("solve_queuing",
-                         dict(MM1, filename="mcp-queue.txt"), 300)]:
+                        ("solve_queuing", "solve_queuing",
+                         dict(MM1, filename="mcp-queue.txt"), 300),
+                        ("solve_linear_programming (visible fallback)",
+                         "solve_linear_programming",
+                         dict(REDDY, filename="mcp-reddy-vis.txt",
+                              silent=False), 300)]:
                     ts = time.time()
                     try:
                         res = await session.call_tool(
@@ -246,15 +262,31 @@ async def run(tora_path: str | None) -> list[dict]:
                             read_timeout_seconds=timeout)
                         payload = _tool_payload(res)
                         ok, detail = _check(name, payload)
-                        steps.append({"step": f"call/{name}",
-                                      "ok": ok,
-                                      "seconds": round(time.time() - ts, 1),
-                                      "is_error": bool(
-                                          getattr(res, "isError", False)),
-                                      "detail": detail,
-                                      "payload": payload})
+                        step = {"step": f"call/{label}",
+                                "ok": ok,
+                                "seconds": round(time.time() - ts, 1),
+                                "is_error": bool(
+                                    getattr(res, "isError", False)),
+                                "detail": detail,
+                                "payload": payload}
+                        # Silent evidence (present on silent solves):
+                        # strategy, seconds, steal count, flash, fallback.
+                        sil = payload.get("silent")
+                        if isinstance(sil, dict):
+                            step["silent"] = {
+                                "strategy": sil.get("strategy"),
+                                "total_seconds": sil.get("total_seconds"),
+                                "steal_count": sil.get("steal_count"),
+                                "passed_zero_steal":
+                                    sil.get("passed_zero_steal"),
+                                "flash_seconds_launcher":
+                                    sil.get("flash_seconds_launcher"),
+                                "fallback": sil.get("fallback"),
+                                "blind_error": sil.get("blind_error"),
+                            }
+                        steps.append(step)
                     except Exception as e:  # noqa: BLE001
-                        steps.append({"step": f"call/{name}", "ok": False,
+                        steps.append({"step": f"call/{label}", "ok": False,
                                       "seconds": round(time.time() - ts, 1),
                                       "error": repr(e)})
     except Exception as e:  # noqa: BLE001 - record, never crash the probe
@@ -281,6 +313,42 @@ def render_manifest(results: list[dict]) -> str:
         elif "error" in r:
             detail = str(r["error"])[:120]
         lines.append(f"| {r['step']} | {r.get('ok')} | {detail} |")
+    lines.append("")
+    lines.append("## Silent evidence (default solve path)")
+    lines.append("")
+    lines.append("The six solve calls above run silent by default "
+                 "(hidden-desktop worker E3 + P2). The last call is "
+                 "the visible fallback (silent=false) and carries no "
+                 "silent evidence by design.")
+    lines.append("")
+    lines.append("| Tool | Seconds | Steals | 0-steal | Flash (s) | "
+                 "Fallback |")
+    lines.append("|---|---|---|---|---|---|")
+    for r in results:
+        sil = r.get("silent")
+        if not isinstance(sil, dict):
+            continue
+        tool = r["step"].replace("call/", "")
+        lines.append(f"| {tool} | {sil.get('total_seconds')} | "
+                     f"{sil.get('steal_count')} | "
+                     f"{sil.get('passed_zero_steal')} | "
+                     f"{sil.get('flash_seconds_launcher')} | "
+                     f"{sil.get('fallback')} |")
+    lines.append("")
+    lines.append("## Blind errors (empty = blind path succeeded)")
+    lines.append("")
+    any_err = False
+    for r in results:
+        sil = r.get("silent")
+        if not isinstance(sil, dict):
+            continue
+        err = sil.get("blind_error")
+        if err:
+            any_err = True
+            lines.append(f"- {r['step'].replace('call/', '')}: {err}")
+    if not any_err:
+        lines.append("- none: every silent call stayed blind, no "
+                     "visible fallback was used.")
     return "\n".join(lines) + "\n"
 
 
