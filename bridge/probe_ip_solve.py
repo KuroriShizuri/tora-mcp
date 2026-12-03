@@ -77,25 +77,38 @@ EXPECT = {
 
 
 def check_case(name: str, outcome: dict) -> dict:
+    """Compare one outcome with its expectation.
+
+    Returns {"pass": bool, "note": str, "expected": dict}. The
+    "expected" value is recorded in the result so RESULTS.json
+    is self-verifying (the extractor prints it; without it the
+    evidence trail needs the probe source to check the
+    assertion happened).
+    """
     expect = EXPECT[name]
     if not outcome.get("solved"):
         return {"pass": False,
-                "note": f"failed at {outcome.get('step', '?')}"}
+                "note": f"failed at {outcome.get('step', '?')}",
+                "expected": expect}
     sol = outcome.get("solution", {})
     if sol.get("status") != expect["status"]:
         return {"pass": False,
                 "note": f"status {sol.get('status')}, "
-                        f"expected {expect['status']}"}
+                        f"expected {expect['status']}",
+                "expected": expect}
     z = sol.get("objective_value")
     if z is None or abs(z - expect["z"]) > 1e-6:
         return {"pass": False,
-                "note": f"z={z}, expected {expect['z']}"}
+                "note": f"z={z}, expected {expect['z']}",
+                "expected": expect}
     for k, v in expect["vars"].items():
         got = sol.get("variables", {}).get(k)
         if got is None or abs(got - v) > 1e-6:
             return {"pass": False,
-                    "note": f"{k}={got}, expected {v}"}
-    return {"pass": True, "note": "matches expectation"}
+                    "note": f"{k}={got}, expected {v}",
+                    "expected": expect}
+    return {"pass": True, "note": "matches expectation",
+            "expected": expect}
 
 
 def render_manifest(results: list[dict]) -> str:
