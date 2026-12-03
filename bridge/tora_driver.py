@@ -38,6 +38,8 @@ itself.
 """
 from __future__ import annotations
 
+import contextlib
+import itertools
 import math
 import os
 import platform
@@ -46,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tora_problem import LPProblem  # noqa: E402
@@ -166,6 +169,36 @@ def find_tora(preferred: str | None = None) -> str | None:
 # only trusts data rows.
 
 PRINT_PRINTER_NAME = "ToraTextOut"
+
+
+# Locale-aware TORA number token (case 10, id-ID, v3 battery).
+# TORA is a VB6 app: it prints decimals with the Windows locale
+# separator — "1,50" under id-ID, "1.50" under en-US — and it
+# never prints a thousands separator ("10000.00", not
+# "10,000.00"). A comma is therefore ALWAYS a decimal separator
+# in a TORA print; a token with several dots ("1.631.128") is a
+# thousands-grouped integer (VB6 Format). _NUM matches integers,
+# dot-decimals, comma-decimals and grouped integers; _f converts
+# any of them to float. It is deliberately group-free ((?:...))
+# so re.findall returns strings, not tuples. Every print parser
+# below must use _NUM/_f, never a dot-only pattern or float() on
+# a raw group — the dot-only patterns truncated "1,50" to 1.0
+# and "0,66667" to 0.0 in v3 (case 10 QUEUE/REDDY/B).
+_NUM = r"-?\d+(?:[.,]\d+)+|-?\d+"
+
+
+def _f(s):
+    """float() for a TORA-printed number token (see _NUM)."""
+    s = str(s).strip()
+    if "," in s:
+        # Comma is the decimal separator; any dots are group
+        # separators: "1.631,50" -> 1631.50, "0,66667" -> 0.66667.
+        return float(s.replace(".", "").replace(",", "."))
+    if s.count(".") > 1:
+        # Thousands-grouped integer: "1.631.128" -> 1631128.0.
+        return float(s.replace(".", ""))
+    return float(s)
+
 
 # SPEED (2026-12-02, profiling run 46793719270): one solve took
 # 92.4 s, of which 25.5 s were fixed time.sleep() calls, 28.67 s
@@ -322,7 +355,7 @@ def _ctypes_menu_command_id(main_hwnd, path):
     return None, "no-command-id", len(path) - 1, []
 
 
-_PRINTER_READY_CACHE: dict[str, bool] = {}
+_PRINTER_READY_CACHE: dict[tuple[str, str], bool] = {}
 
 # Speed round 7: single-flight registry for the background printer
 # setup. One flight per txt path: {"event": threading.Event(),
@@ -332,8 +365,30 @@ _PRINTER_READY_CACHE: dict[str, bool] = {}
 # event instead of starting a second PowerShell run. The thread
 # sets "ok" BEFORE setting the event, so a waiter that sees the
 # event also sees the outcome. Guarded by _PRINTER_SETUP_LOCK.
-_PRINTER_SETUP_FLIGHTS: dict[str, dict] = {}
+_PRINTER_SETUP_FLIGHTS: dict[tuple[str, str], dict] = {}
 _PRINTER_SETUP_LOCK = threading.Lock()
+
+# Case 17 (full 200, run 47014417109): these registries are keyed by
+# (printer, txt path) and the txt path is per-solve (each solve gets
+# its own workdir), so an uncapped dict grows by one entry per solve
+# FOREVER in a long-lived probe process — and every flight entry
+# holds a threading.Event (a kernel handle) that is then never
+# released: +1 handle/solve of permanent leak. Cap both registries
+# (FIFO eviction of the oldest key). Eviction is safe: a driver
+# that already holds a flight reference keeps ITS event alive; a
+# later driver for an evicted key simply starts a fresh warm-up
+# (correct, just slower), and an evicted ready-cache entry is just
+# re-verified. The shared-default-printer key (the hot one for the
+# MCP server) is re-created on next use.
+_PRINTER_REGISTRY_MAX = 16
+
+
+def _registry_put(registry, key, value):
+    """Insert, evicting oldest entries past the cap. Callers must
+    hold _PRINTER_SETUP_LOCK (the lock is not re-entrant)."""
+    registry[key] = value
+    while len(registry) > _PRINTER_REGISTRY_MAX:
+        registry.pop(next(iter(registry)), None)
 
 
 # Speed round 6: the whole file-printer setup as ONE PowerShell script
@@ -341,7 +396,9 @@ _PRINTER_SETUP_LOCK = threading.Lock()
 # the first solve). The script prints one STEP line per stage and
 # "SETUP OK" at the end; any failure exits 1 with a "STEP <name> FAIL"
 # line. The txt path arrives as $args[0] so no quoting of the Windows
-# path is needed. __PRINTER__ is replaced with PRINT_PRINTER_NAME.
+# path is needed. __PRINTER__ is replaced with the driver's
+# printer name (per-call in the MCP server) in
+# _setup_file_printer_sync; __TXTPATH__ likewise.
 _PRINTER_SETUP_PS = r'''
 $txtPath = '__TXTPATH__'
 function Step-Fail($step, $msg) {
@@ -384,8 +441,31 @@ try {
 } catch {
   Step-Fail 'Add-Printer' $_.Exception.Message
 }
-# 5. Set default.
-rundll32 printui.dll,PrintUIEntry /y /n '__PRINTER__'
+# 5. Set default — UI-LESS (Win32_Printer.SetDefaultPrinter).
+#    The old step ran `rundll32 printui.dll,PrintUIEntry /y`:
+#    that rundll32 LINGERED with a "Printers" (#32770) window
+#    that held foreground for ~10-19 s on every subsequent solve
+#    (smoke-10 run 47010476363: 9/10 solves, steals_poll50=1,
+#    fg_pid 8024 then 2632; solve 1 clean). The rundll32 path is
+#    DELETED: printer setup spawns no rundll32 anywhere. Step 6
+#    below still verifies Default=TRUE via Win32_Printer, so a
+#    failed default-set still fails the setup loudly.
+try {
+  $w = Get-CimInstance Win32_Printer -Filter "Name='__PRINTER__'" -ErrorAction Stop
+  if (-not $w) { Step-Fail 'Set-Default' 'printer missing after Add-Printer' }
+  $r = Invoke-CimMethod -InputObject $w -MethodName SetDefaultPrinter -ErrorAction Stop
+  if ($r.ReturnValue -ne 0) { Step-Fail 'Set-Default' "SetDefaultPrinter returned $($r.ReturnValue)" }
+  Write-Output 'STEP Set-Default OK'
+} catch {
+  Step-Fail 'Set-Default' $_.Exception.Message
+}
+# 5b. Sweep leftovers: a printui rundll32 from an OLDER bridge
+#     version (or any stray one) would still steal foreground.
+#     Best-effort — never fails the setup — kill any rundll32
+#     whose command line mentions printui, and report the count.
+$swept = 0
+Get-CimInstance Win32_Process -Filter "Name='rundll32.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'printui' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $swept++ } catch {} }
+Write-Output "STEP Sweep-PrintUI OK ($swept swept)"
 # 6. Verify: printer exists, points at the file port, and is the
 #    default (poll briefly for the default flag to settle). The old
 #    code only checked the printer name, which the Get-Printer error
@@ -404,7 +484,8 @@ if (-not $ok) {
   Step-Fail 'Verify-Default' $state
 }
 Write-Output 'SETUP OK'
-'''.replace("__PRINTER__", PRINT_PRINTER_NAME)
+'''  # __PRINTER__ is replaced per driver instance (its printer
+# name) in _setup_file_printer_sync; __TXTPATH__ likewise.
 
 
 def parse_print_output(text: str) -> dict:
@@ -448,10 +529,10 @@ def parse_print_output(text: str) -> dict:
     else:
         result["status"] = "optimal"
     m = re.search(r"Objective\s+Value\s*(?:\([^)]*\))?\s*=\s*"
-                  r"(-?\d+(?:\.\d+)?)", section)
+                  r"(" + _NUM + r")", section)
     if m:
         try:
-            result["objective_value"] = float(m.group(1))
+            result["objective_value"] = _f(m.group(1))
         except ValueError:
             pass
     # "x1: Exterior  3.00  5.00  15.00" — VALUE is the first number
@@ -460,12 +541,12 @@ def parse_print_output(text: str) -> dict:
     # "=" is allowed between name and value. First occurrence wins.
     for line in section.splitlines():
         m = re.match(r"\s*x\d+:\s*([A-Za-z_][A-Za-z0-9_ ]*?)\s*=?\s+"
-                     r"(-?\d+(?:\.\d+)?)\b", line)
+                     r"(" + _NUM + r")\b", line)
         if m:
             name = m.group(1).strip()
             if name not in result["variables"]:
                 try:
-                    result["variables"][name] = float(m.group(2))
+                    result["variables"][name] = _f(m.group(2))
                 except ValueError:
                     pass
     return result
@@ -499,21 +580,21 @@ def parse_transport_print_output(text: str) -> dict:
     else:
         result["status"] = "optimal"
     m = re.search(r"Objective\s+Value\s*(?:\([^)]*\))?\s*=\s*"
-                  r"(-?\d+(?:\.\d+)?)", section)
+                  r"(" + _NUM + r")", section)
     if m:
         try:
-            result["objective_value"] = float(m.group(1))
+            result["objective_value"] = _f(m.group(1))
         except ValueError:
             pass
     for line in section.splitlines():
         m = re.match(r"\s*(\S+):\s+(\S+)\s+(\S+):\s+(\S+)\s+"
-                     r"(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+"
-                     r"(-?\d+(?:\.\d+)?)\s*$", line)
+                     r"(" + _NUM + r")\s+(" + _NUM + r")\s+"
+                     r"(" + _NUM + r")\s*$", line)
         if m:
             result["allocations"].append({
                 "source": m.group(2), "dest": m.group(4),
-                "amount": float(m.group(5)), "coeff": float(m.group(6)),
-                "contrib": float(m.group(7))})
+                "amount": _f(m.group(5)), "coeff": _f(m.group(6)),
+                "contrib": _f(m.group(7))})
     return result
 
 
@@ -522,10 +603,21 @@ def validate_transport(problem, solution: dict, tol: float = 0.01) -> None:
 
     Fail loudly when: the objective is missing; sum(amount*coeff)
     != objective; any source ships more than its supply; any
-    destination receives less than its demand (balanced problems
-    ship exactly the supply and meet exactly the demand); any
-    amount is negative; an allocation names an unknown source/dest
-    or a pair with a different cost than the problem's.
+    destination receives less than its demand; any amount is
+    negative; an allocation names an unknown source/dest or a pair
+    with a different cost than the problem's.
+
+    Opus fix #2, Failure 6 (dummy-aware, confirmed bridge bug):
+    TORA balances an unbalanced problem internally with a zero-cost
+    dummy row/column and does NOT print the dummy allocations, so
+    the printed real allocations alone never meet the larger side.
+    The totals are therefore checked dummy-aware: real rows/cols
+    are checked for cost, dummy is checked separately (its
+    contribution is 0, and the shortfall/excess must equal exactly
+    the supply/demand imbalance). Balanced problems keep the exact
+    checks. A dummy side IS printed (any name not in the problem)
+    is accepted only with coeff 0 and counted toward the side it
+    serves, mirroring probe_p1_common.check_transport_allocs.
     """
     if solution.get("objective_value") is None:
         raise ValueError("no objective value in the print file")
@@ -539,41 +631,130 @@ def validate_transport(problem, solution: dict, tol: float = 0.01) -> None:
             for j, d in enumerate(problem.dest_names)}
     shipped: dict[str, float] = {s: 0.0 for s in src_names}
     received: dict[str, float] = {d: 0.0 for d in dst_names}
+    # Real-to-real totals only (dummy legs excluded): the dummy
+    # is usually IMPLICIT (TORA prints no dummy rows at all), so
+    # the real totals, not the printed dummy legs, carry the
+    # balance proof. dummy_shipped/dummy_received below count only
+    # dummy legs TORA actually printed, if any.
+    real_shipped: dict[str, float] = {s: 0.0 for s in src_names}
+    real_received: dict[str, float] = {d: 0.0 for d in dst_names}
+    dummy_shipped = 0.0  # real sources -> dummy dest (supply > demand)
+    dummy_received = 0.0  # dummy source -> real dests (demand > supply)
     total = 0.0
     for a in allocs:
         s, d = a["source"], a["dest"]
-        if s not in src_names:
-            raise ValueError(f"unknown source in allocation: {s!r}")
-        if d not in dst_names:
-            raise ValueError(f"unknown destination in allocation: {d!r}")
         if a["amount"] < -tol:
             raise ValueError(f"negative shipment {s}->{d}: {a['amount']}")
-        if abs(a["coeff"] - cost[(s, d)]) > tol:
+        if s in src_names and d in dst_names:
+            if abs(a["coeff"] - cost[(s, d)]) > tol:
+                raise ValueError(
+                    f"cost mismatch {s}->{d}: print {a['coeff']} vs "
+                    f"problem {cost[(s, d)]}")
+            shipped[s] += a["amount"]
+            received[d] += a["amount"]
+            real_shipped[s] += a["amount"]
+            real_received[d] += a["amount"]
+        elif s not in src_names and d in dst_names:
+            # Dummy source serving a real destination: coeff must be 0.
+            if abs(a["coeff"]) > tol:
+                raise ValueError(
+                    f"dummy source {s}->{d} coeff {a['coeff']} != 0")
+            dummy_received += a["amount"]
+            received[d] += a["amount"]
+        elif s in src_names and d not in dst_names:
+            # Real source shipping to a dummy destination: coeff 0.
+            if abs(a["coeff"]) > tol:
+                raise ValueError(
+                    f"dummy dest {s}->{d} coeff {a['coeff']} != 0")
+            dummy_shipped += a["amount"]
+            shipped[s] += a["amount"]
+        else:
             raise ValueError(
-                f"cost mismatch {s}->{d}: print {a['coeff']} vs "
-                f"problem {cost[(s, d)]}")
+                f"allocation with two dummy ends: {s}->{d}")
         if abs(a["amount"] * a["coeff"] - a["contrib"]) > max(
                 tol, 1e-6 * abs(a["contrib"])):
             raise ValueError(
                 f"contrib mismatch {s}->{d}: {a['amount']}*{a['coeff']} "
                 f"!= {a['contrib']}")
-        shipped[s] += a["amount"]
-        received[d] += a["amount"]
         total += a["amount"] * a["coeff"]
     z = solution["objective_value"]
     if abs(total - z) > max(tol, 1e-6 * abs(z)):
         raise ValueError(f"objective mismatch: sum amt*coeff {total} "
                          f"!= printed z {z}")
-    for i, s in enumerate(problem.source_names):
-        if abs(shipped[s] - problem.supply[i]) > tol:
+    total_supply = sum(problem.supply)
+    total_demand = sum(problem.demand)
+    if abs(total_supply - total_demand) <= tol:
+        # Balanced: every source ships exactly its supply, every
+        # destination receives exactly its demand.
+        for i, s in enumerate(problem.source_names):
+            if abs(shipped[s] - problem.supply[i]) > tol:
+                raise ValueError(
+                    f"source {s} shipped {shipped[s]} != supply "
+                    f"{problem.supply[i]}")
+        for j, d in enumerate(problem.dest_names):
+            if abs(received[d] - problem.demand[j]) > tol:
+                raise ValueError(
+                    f"destination {d} received {received[d]} != demand "
+                    f"{problem.demand[j]}")
+    elif total_demand > total_supply:
+        # Dummy row supplies (demand - supply): real sources ship
+        # all their supply to REAL destinations, real destinations
+        # receive at most their demand, and the total shortfall is
+        # exactly the imbalance. The dummy leg itself is usually
+        # implicit (TORA prints no dummy row): dummy_received is
+        # then 0 and the shortfall is total_demand - total_supply
+        # by the real totals alone. If TORA does print the dummy
+        # leg, it must equal the imbalance exactly.
+        imbalance = total_demand - total_supply
+        for i, s in enumerate(problem.source_names):
+            if abs(real_shipped[s] - problem.supply[i]) > tol:
+                raise ValueError(
+                    f"source {s} shipped {real_shipped[s]} != supply "
+                    f"{problem.supply[i]}")
+        for j, d in enumerate(problem.dest_names):
+            if received[d] > problem.demand[j] + tol:
+                raise ValueError(
+                    f"destination {d} received {received[d]} > demand "
+                    f"{problem.demand[j]}")
+        if abs(sum(real_received.values()) - total_supply) > tol:
             raise ValueError(
-                f"source {s} shipped {shipped[s]} != supply "
-                f"{problem.supply[i]}")
-    for j, d in enumerate(problem.dest_names):
-        if abs(received[d] - problem.demand[j]) > tol:
+                f"real destinations received "
+                f"{sum(real_received.values()):.4f}, not total supply "
+                f"{total_supply} (dummy row should supply {imbalance})")
+        if not (abs(dummy_received) <= tol
+                or abs(dummy_received - imbalance) <= tol):
             raise ValueError(
-                f"destination {d} received {received[d]} != demand "
-                f"{problem.demand[j]}")
+                f"dummy row supplied {dummy_received}, expected 0 "
+                f"(implicit) or {imbalance}")
+    else:
+        # Dummy column absorbs (supply - demand): real destinations
+        # receive exactly their demand from REAL sources, real
+        # sources ship at most their supply, and the total excess
+        # is exactly the imbalance. The dummy leg is usually
+        # implicit (no dummy column printed): dummy_shipped is then
+        # 0; if printed, it must equal the imbalance exactly.
+        imbalance = total_supply - total_demand
+        for j, d in enumerate(problem.dest_names):
+            if abs(real_received[d] - problem.demand[j]) > tol:
+                raise ValueError(
+                    f"destination {d} received {real_received[d]} "
+                    f"!= demand {problem.demand[j]}")
+        for i, s in enumerate(problem.source_names):
+            if shipped[s] > problem.supply[i] + tol:
+                raise ValueError(
+                    f"source {s} shipped {shipped[s]} > supply "
+                    f"{problem.supply[i]}")
+        if abs(sum(real_shipped.values()) - total_demand) > tol:
+            raise ValueError(
+                f"real sources shipped "
+                f"{sum(real_shipped.values()):.4f}, not total demand "
+                f"{total_demand} (dummy column should absorb "
+                f"{imbalance})")
+        if not (abs(dummy_shipped) <= tol
+                or abs(dummy_shipped - imbalance) <= tol):
+            raise ValueError(
+                f"dummy column absorbed {dummy_shipped}, expected 0 "
+                f"(implicit) or {imbalance}")
 
 
 def parse_game_print_output(text: str) -> dict:
@@ -606,19 +787,19 @@ def parse_game_print_output(text: str) -> dict:
         return result
     section = text[start:]
     result["status"] = "optimal"
-    m = re.search(r"Value of the game\s*=\s*(-?\d+(?:\.\d+)?)",
+    m = re.search(r"Value of the game\s*=\s*(" + _NUM + r")",
                   section)
     if m:
         try:
-            result["value"] = float(m.group(1))
+            result["value"] = _f(m.group(1))
         except ValueError:
             pass
     for line in section.splitlines():
-        m = re.match(r"\s*(A\d+)\s+((?:-?\d+(?:\.\d+)?\s*)+)$",
+        m = re.match(r"\s*(A\d+)\s+((?:" + _NUM + r"\s*)+)$",
                      line)
         if m:
             result["payoffs"].append(
-                [float(x) for x in m.group(2).split()])
+                [_f(x) for x in m.group(2).split()])
     cur = None
     for line in section.splitlines():
         if "Player A's mix" in line:
@@ -629,24 +810,141 @@ def parse_game_print_output(text: str) -> dict:
             continue
         if cur:
             m = re.match(r"\s*([AB]\d+)\s*=\s*"
-                         r"(-?\d+(?:\.\d+)?)", line)
+                         r"(" + _NUM + r")", line)
             if m:
                 try:
-                    result[cur][m.group(1)] = float(m.group(2))
+                    result[cur][m.group(1)] = _f(m.group(2))
                 except ValueError:
                     pass
     return result
 
 
+def _solve_frac(rows, rhs):
+    """Solve a square linear system over Fractions; None if singular.
+
+    Gaussian elimination with exact arithmetic (no floats, no
+    dependency). Used by the exact zero-sum game solver below.
+    """
+    n = len(rows)
+    a = [[Fraction(rows[i][j]) for j in range(n)] + [Fraction(rhs[i])]
+         for i in range(n)]
+    for col in range(n):
+        piv = None
+        for r in range(col, n):
+            if a[r][col] != 0:
+                piv = r
+                break
+        if piv is None:
+            return None
+        a[col], a[piv] = a[piv], a[col]
+        pv = a[col][col]
+        a[col] = [v / pv for v in a[col]]
+        for r in range(n):
+            if r != col and a[r][col] != 0:
+                f = a[r][col]
+                a[r] = [v - f * w for v, w in zip(a[r], a[col])]
+    return [a[i][n] for i in range(n)]
+
+
+def _solve_zero_sum_game(payoffs):
+    """Exact value + optimal mixes of a two-person zero-sum game.
+
+    Support enumeration over Fractions (Opus fix #2, Failure 7,
+    preferred method): for each support size k and each pair of
+    k-supports (I rows, J columns), solve the square system that
+    makes every row in I earn exactly v against B's mix and every
+    column in J hold A to exactly v against A's mix, then verify
+    the equilibrium exactly (all rows earn <= v, all columns hold
+    >= v, mixes non-negative and summing to 1). No floats, no
+    scipy: exact on every game the bridge validates (2x2, 3x3).
+    Returns (value: Fraction, a_mix: list[Fraction],
+    b_mix: list[Fraction]). Raises ValueError when no equilibrium
+    is found (cannot happen for a finite zero-sum game — minimax
+    guarantees one — so this also guards the enumerator itself).
+    """
+    m = len(payoffs)
+    n = len(payoffs[0])
+    A = [[Fraction(str(payoffs[i][j])) for j in range(n)]
+         for i in range(m)]
+    # Pure-strategy saddle point first (k = 1 is covered by the
+    # loop below, but this documents the degenerate case).
+    for k in range(1, min(m, n) + 1):
+        for rows_I in itertools.combinations(range(m), k):
+            for cols_J in itertools.combinations(range(n), k):
+                # B's mix y (support J) + v: rows in I earn v,
+                # sum y = 1. Unknowns: y_j (j in J), v.
+                mat = []
+                rhs = []
+                for i in rows_I:
+                    mat.append([A[i][j] for j in cols_J] + [Fraction(-1)])
+                    rhs.append(Fraction(0))
+                mat.append([Fraction(1)] * k + [Fraction(0)])
+                rhs.append(Fraction(1))
+                sol = _solve_frac(mat, rhs)
+                if sol is None:
+                    continue
+                y_vals, v = sol[:k], sol[k]
+                if any(y < 0 for y in y_vals):
+                    continue
+                y = [Fraction(0)] * n
+                for j, yv in zip(cols_J, y_vals):
+                    y[j] = yv
+                # A's mix x (support I) + v: cols in J hold v,
+                # sum x = 1. Unknowns: x_i (i in I), v (must match).
+                mat2 = []
+                rhs2 = []
+                for j in cols_J:
+                    mat2.append([A[i][j] for i in rows_I]
+                                + [Fraction(-1)])
+                    rhs2.append(Fraction(0))
+                mat2.append([Fraction(1)] * k + [Fraction(0)])
+                rhs2.append(Fraction(1))
+                sol2 = _solve_frac(mat2, rhs2)
+                if sol2 is None:
+                    continue
+                x_vals, v2 = sol2[:k], sol2[k]
+                if v2 != v or any(x < 0 for x in x_vals):
+                    continue
+                x = [Fraction(0)] * m
+                for i, xv in zip(rows_I, x_vals):
+                    x[i] = xv
+                # Exact equilibrium verification (no tolerance:
+                # Fractions compare exactly).
+                if any(sum(A[i][j] * y[j] for j in range(n)) > v
+                       for i in range(m)):
+                    continue
+                if any(sum(A[i][j] * x[i] for i in range(m)) < v
+                       for j in range(n)):
+                    continue
+                return v, x, y
+    raise ValueError("no zero-sum equilibrium found by support "
+                     "enumeration (payoffs=%r)" % (payoffs,))
+
+
 def validate_game(problem, solution: dict, tol: float = 0.01) -> None:
     """Check TORA's printed Game numbers against the problem.
 
-    Independent Nash-equilibrium check (no LP solved here): with
-    the printed mixes, no pure row of A earns more than the value
-    against B's mix, and no pure column of B holds A below the
-    value against A's mix; both mixes sum to 1 and stay in [0, 1];
-    the printed payoff matrix matches the problem. Any failure
-    raises ValueError naming the check.
+    Opus fix #2, Failure 7 (probe bug: validator too strict and
+    using the wrong method — TORA's mixes are correct, the failures
+    were rounding artefacts). TORA prints mixes/value to 2
+    decimals, so the checks must be rounding-aware:
+
+    * mix sums: tolerance 0.02 (worst case for n values rounded
+      to k decimals is n * 0.5 * 10^-k; 3 * 0.005 = 0.015, so
+      0.01 was mathematically too tight for RPS 0.33+0.33+0.33).
+    * preferred method: solve the game EXACTLY here
+      (_solve_zero_sum_game, Fractions) and check TORA's printed
+      value/mix against the exact ones within 0.5 * 10^-k per
+      component (0.005 for 2-decimal prints), with the
+      no-pure-strategy-beats-value check run against the exact mix.
+    * fallback when the exact solve is unavailable: Nash check on
+      the printed mixes with a per-row deviation tolerance of
+      0.005 * sum(|payoffs in that row/column|) — the rounding
+      propagation bound (13a: 0.005 * (|3|+|-1|) = 0.02, so row A1
+      earning 0.16 against the rounded B mix passes vs value 0.14).
+    The printed payoff matrix must still match the problem, and
+    mixes must stay in [0, 1]. Any failure raises ValueError
+    naming the check.
     """
     errors = []
     value = solution.get("value")
@@ -660,10 +958,12 @@ def validate_game(problem, solution: dict, tol: float = 0.01) -> None:
         errors.append(f"A mix keys {sorted(a_mix)} != rows {rows}")
     if set(b_mix) != set(cols):
         errors.append(f"B mix keys {sorted(b_mix)} != cols {cols}")
+    # Mix sums: 0.02, the rounding bound for 2-decimal prints
+    # (never the old flat 0.01, which RPS 0.99 fails by float noise).
     for label, mix in (("A", a_mix), ("B", b_mix)):
         if mix:
             s = sum(mix.values())
-            if abs(s - 1.0) > tol:
+            if abs(s - 1.0) > 0.02:
                 errors.append(f"Player {label}'s mix sums to {s:.4f}, "
                               f"not 1")
             for k, v in mix.items():
@@ -681,21 +981,67 @@ def validate_game(problem, solution: dict, tol: float = 0.01) -> None:
                 if abs(a - b) > tol:
                     errors.append(f"payoff A{i + 1}B{j + 1}: printed "
                                   f"{b}, problem {a}")
-    if value is not None and set(a_mix) == set(rows) \
-            and set(b_mix) == set(cols):
+    if errors:
+        raise ValueError("game validation failed: " + "; ".join(errors))
+    if value is None or set(a_mix) != set(rows) \
+            or set(b_mix) != set(cols):
+        return
+    # Preferred method: exact solve, per-component 0.005.
+    try:
+        exact_v, exact_a, exact_b = _solve_zero_sum_game(
+            problem.payoffs)
+    except ValueError:
+        exact_v = exact_a = exact_b = None
+    if exact_v is not None:
+        if abs(value - float(exact_v)) > 0.005 + 1e-9:
+            errors.append(f"value: printed {value} != exact "
+                          f"{float(exact_v):.5f}")
+        for r, want in zip(rows, exact_a):
+            if abs(a_mix[r] - float(want)) > 0.005 + 1e-9:
+                errors.append(f"row mix {r}: printed {a_mix[r]} != "
+                              f"exact {float(want):.5f}")
+        for c, want in zip(cols, exact_b):
+            if abs(b_mix[c] - float(want)) > 0.005 + 1e-9:
+                errors.append(f"col mix {c}: printed {b_mix[c]} != "
+                              f"exact {float(want):.5f}")
+        # Nash check against the EXACT mix (exact by construction;
+        # this guards the enumerator, not TORA's rounding).
+        bv = [float(v) for v in exact_b]
+        for i, row in enumerate(problem.payoffs):
+            exp = sum(row[j] * bv[j] for j in range(len(cols)))
+            if exp > float(exact_v) + 1e-9:
+                errors.append(f"exact row A{i + 1} earns {exp:.4f} "
+                              f"vs exact B mix, above value "
+                              f"{float(exact_v):.4f}")
+        av = [float(v) for v in exact_a]
+        for j in range(len(cols)):
+            exp = sum(problem.payoffs[i][j] * av[i]
+                      for i in range(len(rows)))
+            if exp < float(exact_v) - 1e-9:
+                errors.append(f"exact column B{j + 1} holds A to "
+                              f"{exp:.4f} vs exact A mix, below value "
+                              f"{float(exact_v):.4f}")
+    else:
+        # Fallback: Nash check on the PRINTED mixes with the
+        # rounding-propagation bound per row/column.
         bv = [b_mix[c] for c in cols]
         for i, row in enumerate(problem.payoffs):
             exp = sum(row[j] * bv[j] for j in range(len(cols)))
-            if exp > value + tol:
+            row_tol = 0.005 * sum(abs(p) for p in row)
+            if exp > value + row_tol:
                 errors.append(f"row A{i + 1} earns {exp:.4f} vs B's "
-                              f"mix, above the value {value}")
+                              f"mix, above the value {value} "
+                              f"(tol {row_tol:.4f})")
         av = [a_mix[r] for r in rows]
         for j in range(len(cols)):
             exp = sum(problem.payoffs[i][j] * av[i]
                       for i in range(len(rows)))
-            if exp < value - tol:
+            col_tol = 0.005 * sum(abs(problem.payoffs[i][j])
+                                  for i in range(len(rows)))
+            if exp < value - col_tol:
                 errors.append(f"column B{j + 1} holds A to {exp:.4f} "
-                              f"vs A's mix, below the value {value}")
+                              f"vs A's mix, below the value {value} "
+                              f"(tol {col_tol:.4f})")
     if errors:
         raise ValueError("game validation failed: " + "; ".join(errors))
 
@@ -727,21 +1073,21 @@ def parse_network_print_output(text: str) -> dict:
     section = text[start:]
     result["status"] = "optimal"
     m = re.search(r"Updated minimal tree length\s*=\s*"
-                  r"(-?\d+(?:\.\d+)?)", section)
+                  r"(" + _NUM + r")", section)
     if m:
         try:
-            result["length"] = float(m.group(1))
+            result["length"] = _f(m.group(1))
         except ValueError:
             pass
     for line in section.splitlines():
-        m = re.match(r"\s*\d+\.\s+Connect N(\d+)\s*\[[\d.]+\]\s*"
-                     r"to N(\d+)\s*\[[\d.]+\]:\s*Length\s*=\s*"
-                     r"(-?\d+(?:\.\d+)?)", line)
+        m = re.match(r"\s*\d+\.\s+Connect N(\d+)\s*\[[\d.,]+\]\s*"
+                     r"to N(\d+)\s*\[[\d.,]+\]:\s*Length\s*=\s*"
+                     r"(" + _NUM + r")", line)
         if m:
             result["edges"].append({
                 "from_node": int(m.group(1)),
                 "to_node": int(m.group(2)),
-                "length": float(m.group(3))})
+                "length": _f(m.group(3))})
     return result
 
 
@@ -848,14 +1194,14 @@ def parse_shortest_print_output(text: str) -> dict:
     section = text[m.start():]
     for line in section.splitlines():
         row = re.search(
-            r"(\d+)-0\.00(\d+)-0\.00\s+(-?\d+(?:\.\d+)?)\s+"
+            r"(\d+)-0[.,]00(\d+)-0[.,]00\s+(" + _NUM + r")\s+"
             r"((?:\d+-\s*)+\d+)", line)
         if row:
             return {"status": "optimal",
                     "algorithm": m.group(1).lower(),
                     "from_node": int(row.group(1)),
                     "to_node": int(row.group(2)),
-                    "distance": float(row.group(3)),
+                    "distance": _f(row.group(3)),
                     "route": [int(x) for x in
                               re.findall(r"\d+", row.group(4))],
                     "raw_text": text}
@@ -1013,11 +1359,14 @@ def parse_flow_print_output(text: str) -> dict:
     MAXIMUM FLOW, not MAXIMAL FLOW, and the value label is
     "Maximum flow in network =". Each data row is "Ni:<diag>"
     followed by the n-1 off-diagonal flows -- the label's colon
-    value IS the diagonal i->i flow (0). The header row carries
-    several "N<k>:" labels and is excluded by requiring exactly
-    one such label per data row. Returns {"status", "value",
-    "flows", "raw_text"} or {"status": "unknown", "raw_text"}
-    when the header/value/matrix is missing.
+    value IS the diagonal i->i flow (0). At wide n the matrix
+    prints in COLUMN BLOCKS (v3 case 14: n=10 prints cols 1-6
+    then 7-10, each block re-listing rows N1..Nn; n=50 likewise):
+    a header line lists the block's columns, then each row
+    carries only that block's off-diagonal flows (its own
+    column skipped). Returns {"status", "value", "flows",
+    "raw_text"} or {"status": "unknown", "raw_text"} when the
+    header/value/matrix is missing.
     """
     result: dict = {"status": "unknown", "raw_text": text}
     if not text:
@@ -1025,29 +1374,76 @@ def parse_flow_print_output(text: str) -> dict:
     if "MAXIMUM FLOW -- OUTPUT SUMMARY" not in text:
         return result
     m = re.search(r"Maximum flow in network\s*=\s*"
-                  r"(-?\d+(?:\.\d+)?)", text)
+                  r"(" + _NUM + r")", text)
     if m is None:
         return result
-    rows: dict[int, list[float]] = {}
+    # The matrix prints in COLUMN BLOCKS, not wrapped rows (v3
+    # case 14, n=10 and n=50): a header line lists the block's
+    # columns ("N1:0.00 ... N6:0.00"), then rows N1..Nn each carry
+    # the block's columns; then the next header block. A data row
+    # is "Ni:<diag>" (the label value IS the diagonal i->i flow)
+    # followed by the off-diagonal flows for the block's columns
+    # EXCEPT i, in ascending order — the diagonal position prints
+    # blank, so the numbers are assigned by order, not by column
+    # position. A header line is a line of bare labels only; a
+    # single-label bare line is a header unless it continues the
+    # ascending data-row sequence of the current block (the
+    # diag-only data row of a 1-column block looks identical).
+    # Diagonals are recorded from every label (headers carry them
+    # too), so the 1-node edge case still completes.
+    cells: dict[tuple[int, int], float] = {}
+    cols: list[int] = []
+    block_rows: set[int] = set()
+    max_node = 0
+
+    def _header(label_vals):
+        nonlocal cols, block_rows
+        cols = [i for i, _v in label_vals]
+        block_rows = set()
+        for i, v in label_vals:
+            cells[(i, i)] = _f(v)
+
     for line in text.splitlines():
-        if len(re.findall(r"N\d+:", line)) != 1:
+        label_vals = [(int(a), b) for a, b in re.findall(
+            r"N(\d+):(" + _NUM + r")", line)]
+        if not label_vals:
             continue
-        row = re.match(r"\s*N(\d+):(-?\d+(?:\.\d+)?)\s*(.*)$", line)
-        if not row:
+        rest = re.sub(r"N\d+:(?:" + _NUM + r")", " ", line)
+        if re.search(r"[-+0-9.,]", rest):
+            # Data row: exactly one label + bare numbers.
+            if len(label_vals) != 1:
+                continue
+            i, diag = label_vals[0]
+            cells[(i, i)] = _f(diag)
+            max_node = max(max_node, i)
+            off = [c for c in cols if c != i]
+            vals = [_f(x) for x in re.findall(_NUM, rest)]
+            if len(vals) != len(off):
+                return result
+            for c, v in zip(off, vals):
+                cells[(i, c)] = v
+            block_rows.add(i)
             continue
-        vals = [float(row.group(2))]
-        vals += [float(x) for x in
-                 re.findall(r"-?\d+(?:\.\d+)?", row.group(3))]
-        rows[int(row.group(1))] = vals
-    if not rows:
+        # Pure-label line: header, unless it continues the current
+        # block's ascending data-row sequence (diag-only data row).
+        k = label_vals[0][0]
+        if len(label_vals) == 1 and block_rows \
+                and k == max(block_rows) + 1:
+            cells[(k, k)] = _f(label_vals[0][1])
+            max_node = max(max_node, k)
+            block_rows.add(k)
+            continue
+        _header(label_vals)
+        max_node = max(max_node, max(cols))
+    if not cells or max_node == 0:
         return result
-    nodes = sorted(rows)
-    if nodes != list(range(1, len(nodes) + 1)):
+    n = max_node
+    if any((i, j) not in cells
+           for i in range(1, n + 1) for j in range(1, n + 1)):
         return result
-    flows = [rows[i] for i in nodes]
-    if any(len(r) != len(flows) for r in flows):
-        return result
-    return {"status": "optimal", "value": float(m.group(1)),
+    flows = [[cells[(i, j)] for j in range(1, n + 1)]
+             for i in range(1, n + 1)]
+    return {"status": "optimal", "value": _f(m.group(1)),
             "flows": flows, "raw_text": text}
 
 
@@ -1142,9 +1538,9 @@ def parse_queuing_print_output(text: str) -> dict:
 
     def _clean(pat: str):
         for ln in lines:
-            found = re.search(pat + r"\s*=\s*(-?\d+(?:\.\d+)?)", ln)
+            found = re.search(pat + r"\s*=\s*(" + _NUM + r")", ln)
             if found:
-                return float(found.group(1))
+                return _f(found.group(1))
         return None
 
     def _after(anchor_pat: str):
@@ -1152,10 +1548,10 @@ def parse_queuing_print_output(text: str) -> dict:
         for i, ln in enumerate(lines):
             if re.search(anchor_pat, ln):
                 for j in range(i + 1, len(lines)):
-                    found = re.search(r"=\s*(-?\d+(?:\.\d+)?)",
+                    found = re.search(r"=\s*(" + _NUM + r")",
                                       lines[j])
                     if found:
-                        return float(found.group(1)), j
+                        return _f(found.group(1)), j
                 return None, None
         return None, None
 
@@ -1173,18 +1569,258 @@ def parse_queuing_print_output(text: str) -> dict:
     if any(v is None for v in vals.values()):
         return {"status": "unknown", "raw_text": text, **vals}
     # Pn table: triples (n, Pn, cumulative) in the lines after Wq.
+    # The numbers are locale-formatted like the metrics above
+    # ("0,33333" under id-ID) — the dot-only pattern matched
+    # nothing there in v3, so pn (and p0) was never populated.
     pn: dict[int, float] = {}
     pn_cum: dict[int, float] = {}
     tail = "\n".join(lines[wq_idx + 1:]) if wq_idx is not None else ""
     for n_s, p_s, c_s in re.findall(
-            r"(\d+)\s+(\d+\.\d+)\s+(\d+\.\d+)", tail):
-        pn[int(n_s)] = float(p_s)
-        pn_cum[int(n_s)] = float(c_s)
+            r"(\d+)\s+(" + _NUM + r")\s+(" + _NUM + r")", tail):
+        pn[int(n_s)] = _f(p_s)
+        pn_cum[int(n_s)] = _f(c_s)
     return {"status": "optimal",
             "scenario": int(m.group(1)), "model": m.group(2),
             "system_limit": m.group(3).strip(),
             "source_limit": m.group(4).strip(),
             **vals, "pn": pn, "pn_cum": pn_cum, "raw_text": text}
+
+
+def parse_guided_bb_tree_print_output(text: str) -> dict:
+    """Parse TORA's INTEGER PROGRAMMING B&B TREE print file.
+
+    Proven on the REAL guided print (recon phase 6, run
+    47055685306, Opus case-8 problem, x1-first): the tree section
+    opens with "Optimum solution encountered at subrpoblem N20:"
+    (TORA's own typo), "Objective Value = 23.00", "x1 =  3",
+    "x2 =  2", then one block per subproblem:
+    "Subproblem N10" / "Defining branches: " / "Objective value,
+    z= 23.75" / "Branching variable: x1=3.75"; N20 (from N10,
+    x1<=3, z= 23.00, "None (integer solution)"); N21 (from N10,
+    x1>=4, z= 23.33, "x2=0.83"); N30 (from N21, x1>=4, x2<=0,
+    z= 22.50, "z <= LBound"); N31 (from N21, x1>=4, x2>=1, no
+    objective value, "infeasible"). TORA prints "x?" as the
+    branching variable of a node that was never branched
+    (Opus #12 §B-4/Q2: case-8 x2-first N31); the parser records
+    that as "unknown" explicitly -- never a guessed value. The
+    input-echo section above it is garbled (overlapping FlexGrid
+    text) and is ignored: the parse is anchored on the B&B TREE
+    header. Returns
+    {"status": "optimal", "objective_value", "variables",
+    "optimum_node", "nodes": [...]} or {"status": "unknown",
+    "raw_text": text} when the optimum block is missing.
+    """
+    if "INTEGER PROGRAMMING B&B TREE" not in text:
+        return {"status": "unknown", "raw_text": text}
+    lines = text.splitlines()
+    opt_node, opt_z, variables = None, None, {}
+    for i, ln in enumerate(lines):
+        m = re.search(
+            r"Optimum solution encountered at subrpoblem\s+(N\d+)\s*:",
+            ln)
+        if not m:
+            continue
+        opt_node = m.group(1)
+        for j in range(i + 1, min(i + 10, len(lines))):
+            mz = re.search(r"Objective Value\s*=\s*(" + _NUM + r")",
+                           lines[j])
+            if mz:
+                opt_z = _f(mz.group(1))
+            mv = re.search(r"^\s*(x\d+)\s*=\s*(" + _NUM + r")\s*$",
+                           lines[j])
+            if mv:
+                variables[mv.group(1)] = _f(mv.group(2))
+        break
+    nodes = []
+    for i, ln in enumerate(lines):
+        m = re.search(
+            r"^\s*Subproblem\s+(N\d+)(?:\s+\(from\s+(N\d+)\))?", ln)
+        if not m:
+            continue
+        node = {"id": m.group(1), "parent": m.group(2)}
+        for j in range(i + 1, min(i + 10, len(lines))):
+            l2 = lines[j]
+            if re.search(r"^\s*Subproblem\s+N\d+", l2):
+                break
+            mb = re.search(r"Defining branches:\s*(.*)", l2)
+            if mb:
+                node["branches"] = mb.group(1).strip()
+            mz = re.search(r"Objective value,\s*z=\s*(" + _NUM + r")",
+                           l2)
+            if mz:
+                node["z"] = _f(mz.group(1))
+            mv = re.search(r"Branching variable:\s*(.*)", l2)
+            if mv:
+                node["branching"] = mv.group(1).strip()
+        # TORA's "x?" is the placeholder for a node whose
+        # branching variable was never chosen (Opus #12 §B-4/Q2:
+        # the ug7 screenshot shows the live tree cell reading
+        # "x?" for N21 while the branch grid above it shows the
+        # node's values, x1=4, x2=0.83 -- so it is not a
+        # truncation). Record it as "unknown" explicitly, and do
+        # the same when the line is absent entirely: the gate
+        # treats an unknown branching with z above the optimum
+        # as an open node. Never invent a value here.
+        if node.get("branching") == "x?":
+            node["branching"] = "unknown"
+        node.setdefault("branching", "unknown")
+        nodes.append(node)
+    if opt_node is None or opt_z is None or not variables:
+        return {"status": "unknown", "raw_text": text, "nodes": nodes}
+    return {"status": "optimal", "objective_value": opt_z,
+            "variables": variables, "optimum_node": opt_node,
+            "nodes": nodes, "raw_text": text}
+
+
+def verify_guided_tree_complete(guided_report, parsed):
+    """Fail-closed check for a User-guided B&B solve (Opus #11 Q2;
+    rule 3 tightened per Opus #12 §B-4/Q2).
+
+    The guided loop only clicks levels 0-1, and level-1 branches
+    are recorded as ASSUMED (no child-click verify -- the L2
+    geometry + grid auto-scroll make it unreliable). The print
+    is the ground truth, so the loop must never return a partial
+    tree as a success. This pure function enforces that, from
+    the loop's visited report + the parsed B&B TREE print:
+
+    1. The print must carry an optimum block (status optimal
+       with an optimum node) -- else "unverified".
+    2. Every branch the loop recorded (level 0 verified or
+       level 1 assumed) must be confirmed by the print: the
+       branched node must have at least one child node in the
+       parsed tree -- else "unverified".
+    3. No childless node may be left open: a node with no
+       children in the print that is not an integer solution,
+       not infeasible, and not fathomed by bound, whose bound
+       is BETTER than the incumbent, means the tree needs a
+       further branch the loop cannot do -- "unsupported"
+       (explicit error, never a partial success). "Better"
+       flips with the optimization sense (Opus #13 S1): above
+       the optimum for Maximize, below it for Minimize. The
+       sense comes from parsed["sense"] ("Maximize" |
+       "Minimize"), threaded from the problem file by the
+       caller -- NEVER from the print, whose input-echo
+       section is garbled ("Maximize" reads as overlapping
+       fragments; recon phase 6). A missing or unknown sense
+       is "unverified" (fail-closed): the gate must NOT
+       default to Maximize, because a minimization tree with
+       an open node would then pass as optimal. Fathomed by
+       bound is likewise sense-aware: "z <= LBound" for
+       Maximize, "z >= UBound" for Minimize (the incumbent is
+       a lower bound on a maximum, an upper bound on a
+       minimum). Tolerance is explicit: a node is open only
+       when z > optimum + 1e-6 (Maximize) or
+       z < optimum - 1e-6 (Minimize), on the two-decimal
+       values as parsed. This applies at EVERY depth, and to
+       EVERY non-terminal branching text: a fractional
+       "xN=v.v", TORA's "x?" placeholder for a never-branched
+       node (recorded as "unknown" by the parser), or anything
+       else unparseable. A branching value the gate cannot
+       parse is treated as open, never skipped -- skipping on
+       a failed regex match was the hole that let the case-8
+       x2-first tree pass with N31 open (z=23.33 above the
+       23.0 incumbent, branching "x?"). Raises
+    ValueError("unsupported: ...") or ValueError("unverified:
+    ..."). Returns a short summary dict on success.
+    """
+    nodes = parsed.get("nodes") or []
+    if parsed.get("status") != "optimal" or not parsed.get(
+            "optimum_node"):
+        raise ValueError(
+            "unverified: guided print has no optimum block "
+            f"(status={parsed.get('status')!r}) -- the loop did "
+            "not reach a proven optimum")
+    opt_z = parsed.get("objective_value")
+    # Opus #13 S1: the open-node rule flips with the
+    # optimization sense, so the gate refuses to run without
+    # one -- a missing sense is "unverified", never a silent
+    # default to Maximize (which would let a minimization
+    # tree with an open node pass as optimal).
+    sense = parsed.get("sense")
+    if sense not in ("Maximize", "Minimize"):
+        raise ValueError(
+            "unverified: guided print carries no optimization "
+            f"sense (sense={sense!r}) -- the gate cannot tell "
+            "whether an open node sits above (Maximize) or "
+            "below (Minimize) the incumbent; sense must be "
+            "threaded from the problem file")
+    confirmed = 0
+    visited = (guided_report or {}).get("visited") or {}
+    for nid, info in visited.items():
+        var = (info or {}).get("branched")
+        if not var:
+            continue
+        children = [n for n in nodes if n.get("parent") == nid]
+        if not children:
+            raise ValueError(
+                f"unverified: branch at {nid} on {var} not "
+                "confirmed by the print (no child node) -- the "
+                "assumed branch may never have happened")
+        confirmed += 1
+
+    # Rule 3 (Opus #12 §B-4/Q2, sense-aware per Opus #13 S1):
+    # ANY childless node that is not terminal and whose bound
+    # is BETTER than the incumbent is OPEN, at ANY depth --
+    # above it for Maximize (z > optimum + 1e-6), below it
+    # for Minimize (z < optimum - 1e-6), on the two-decimal
+    # values as parsed. Terminal = integer solution,
+    # infeasible, or fathomed by bound -- "z <= LBound" under
+    # Maximize, "z >= UBound" under Minimize (the incumbent
+    # is a lower bound on a maximum, an upper bound on a
+    # minimum). Anything else -- a fractional "xN=v.v", an
+    # "unknown" branching (TORA's "x?" for a node that was
+    # never branched), or any other unparseable text -- is
+    # branchable, so a bound better than the incumbent means
+    # the tree is unfinished and the loop must NOT report it
+    # as optimal. Never skip a node because its branching
+    # text fails to match a pattern: that skip was the hole
+    # that let the x2-first tree (N31, z=23.33 > incumbent
+    # 23.0) pass. The same hole existed for minimization:
+    # under the old sense-blind rule the min x2-first tree
+    # (N31, z=-23.33 below the -23.0 incumbent) passed as
+    # optimal -- the live proof is probe_min_ip.py.
+    def _is_terminal(branching):
+        b = (branching or "").strip().lower()
+        if (b.startswith("none (integer solution)")
+                or b == "infeasible"):
+            return True
+        # Fathomed-by-bound text flips with the sense; only
+        # the text matching THIS run's sense counts. (A
+        # fathomed node's z is on the worse side of the
+        # incumbent anyway, so the z comparison below would
+        # exclude it even if the text were misread -- the
+        # terminal check is defense in depth, and it must
+        # never terminal-ize an open node of the other sense.)
+        if sense == "Maximize":
+            return b.replace(" ", "") == "z<=lbound"
+        return b.replace(" ", "") == "z>=ubound"
+
+    for n in nodes:
+        nid = n.get("id")
+        if any(c.get("parent") == nid for c in nodes):
+            continue
+        if _is_terminal(n.get("branching")):
+            continue
+        z = n.get("z")
+        if sense == "Maximize":
+            is_open = (z is not None and opt_z is not None
+                       and z > opt_z + 1e-6)
+            better = "above"
+        else:
+            is_open = (z is not None and opt_z is not None
+                       and z < opt_z - 1e-6)
+            better = "below"
+        if is_open:
+            raise ValueError(
+                f"unsupported: open node {nid} (branching "
+                f"{(n.get('branching') or '').strip()!r}, z={z}, "
+                f"optimum {opt_z}, sense {sense} -- bound is "
+                f"{better} the incumbent) -- the tree needs a "
+                "further branch at this node; the guided loop "
+                "only clicks levels 0-1")
+    return {"branches_confirmed": confirmed, "nodes": len(nodes),
+            "optimum_node": parsed.get("optimum_node"),
+            "sense": sense}
 
 
 def _queue_birth_death(lam: float, mu: float, c: int,
@@ -1366,16 +2002,124 @@ def _default_log(*args) -> None:
     print(*args, file=sys.stderr)
 
 
+_PRINT_MUTEX_NAME = "ToraSilentPrintMutex"
+
+
+@contextlib.contextmanager
+def _print_lock(timeout_s: float = 120.0):
+    """Cross-process mutex around the default-printer switch + print.
+
+    Case 9 (v3 battery): the default printer is machine-global,
+    so two concurrent solves with per-call printers still race:
+    A verifies/sets its printer as default, B does the same, then
+    A prints into B's file. Holding this named mutex from the
+    print-step's setup-verify through the file read serializes
+    ONLY the print phase (~1-2 s); the ~20 s solves still run
+    concurrently. A holder that dies abandons the mutex, which
+    still grants ownership (WAIT_ABANDONED). No-op on non-Windows.
+    """
+    if not is_windows():
+        yield
+        return
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                      ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p,
+                                             ctypes.c_ulong]
+    kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.ReleaseMutex.restype = ctypes.c_bool
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    handle = kernel32.CreateMutexW(None, False, _PRINT_MUTEX_NAME)
+    if not handle:
+        raise RuntimeError("print lock: CreateMutexW failed")
+    try:
+        rc = kernel32.WaitForSingleObject(handle, int(timeout_s * 1000))
+        if rc not in (0x0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+            raise RuntimeError(
+                f"print lock: WaitForSingleObject rc={rc} after "
+                f"{timeout_s:.0f} s (another solve is printing?)")
+        try:
+            yield
+        finally:
+            kernel32.ReleaseMutex(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+
+# Opus #11 Q4: modal-dialog dismissal is ALLOW-LISTED (shared
+# rule for the visible driver and the silent driver, which has
+# its own copy of _dialog_action in tora_silent.py).
+#
+# The ONLY informational dialog TORA ever shows at print time in
+# all evidence runs is Network's "Optimum" ("Last row completes
+# minimal spanning tree", 9 occurrences in gh-proof-run, all MST).
+# "Open" / "Save?" are expected dialogs with dedicated handlers
+# (file-open flow, _answer_save_dialog) -- the generic dismisser
+# never touches them. Any other TORA-owned #32770 at print time
+# is UNKNOWN: the solve fails WITH a dump (title + texts),
+# never silently OK-dismissed. In particular "Open FileSave As
+# Warning" (buttons &Yes/&No, no OK button) is never answered
+# with an automatic overwrite confirmation -- it fails the solve
+# with its texts in the error.
+KNOWN_INFORMATIONAL_DIALOG_TITLES = ("Optimum",)
+_DIALOG_HANDLER_OWNED_TITLES = ("Open", "Save?")
+
+
+def _dialog_action(title):
+    """Pure classifier (Linux-testable): what the generic
+    modal-dialog dismisser does with a TORA-owned #32770 of
+    this title: "dismiss" (known informational), "ignore"
+    (expected dialog, a dedicated handler owns it), "fail"
+    (unknown -- failure with a dump, never silently dismissed)."""
+    low = (title or "").lower()
+    if "filesave" in low or "save as" in low:
+        # Explicit deny (Q4 audit #8): an overwrite-confirmation
+        # dialog ("Open FileSave As Warning", "Save As") must
+        # FAIL, never be OK-clicked -- even if a future edit ever
+        # puts such a title on some other list.
+        return "fail"
+    if title in KNOWN_INFORMATIONAL_DIALOG_TITLES:
+        return "dismiss"
+    if title in _DIALOG_HANDLER_OWNED_TITLES:
+        return "ignore"
+    return "fail"
+
+
 class ToraDriver:
     """Drive real TORA.exe on Windows. File writing works everywhere."""
 
     def __init__(self, tora_path: str | None = None, workdir: str | None = None,
-                 log=_default_log):
+                 log=_default_log, printer_name: str | None = None,
+                 warm_ui_automation: bool = True):
         self.tora_path = tora_path or find_tora()
         self.workdir = workdir or os.getcwd()
         self.log = log
+        # Case 9 (v3 battery): concurrent solves shared one printer
+        # ("ToraTextOut") and one file port (workdir/tora-out.txt)
+        # and cross-contaminated SILENTLY. A per-call printer name
+        # (plus a per-call workdir, owned by the caller) gives each
+        # solve its own printer + port. None = the shared default.
+        self.printer_name = printer_name or PRINT_PRINTER_NAME
         self.proc: subprocess.Popen | None = None
         self._file_printer_ready = False
+        # Opus #11 Q4(c): every dialog the generic dismisser
+        # OK-dismisses is recorded here and attached to the solve
+        # result as "dialogs_dismissed" (reset per solve in
+        # solve_lp_file). _dialogs_answered records the expected
+        # "Save?" dialog answered No (Q4 audit #9) the same way.
+        self._dialogs_dismissed: list[str] = []
+        self._dialogs_answered: list[str] = []
+        # Case 17 v4: stored (was a bare name in _background_warmup,
+        # which raised NameError and killed the warm-up thread, so
+        # the printer flight event was never set and every
+        # _setup_file_printer() waited out the full 120 s flight
+        # timeout — ~122 s print steps on EVERY solve).
+        self.warm_ui_automation = warm_ui_automation
         # Speed round 7: background warm-up. The printer setup costs
         # ~6.8 s on the cold first solve (trace run 46803737435) --
         # starting it here lets it overlap the ~10 s of GUI work
@@ -1388,13 +2132,16 @@ class ToraDriver:
         # unchanged. Daemon thread -- it never blocks process exit.
         if is_windows():
             txt_path = os.path.join(self.workdir, "tora-out.txt")
+            # Keyed by (printer, txt path): per-call printers must
+            # never share a flight with the default printer.
+            flight_key = (self.printer_name, txt_path)
             with _PRINTER_SETUP_LOCK:
-                flight = _PRINTER_SETUP_FLIGHTS.get(txt_path)
+                flight = _PRINTER_SETUP_FLIGHTS.get(flight_key)
                 start_thread = flight is None
                 if start_thread:
-                    _PRINTER_SETUP_FLIGHTS[txt_path] = {
+                    _registry_put(_PRINTER_SETUP_FLIGHTS, flight_key, {
                         "event": threading.Event(),
-                        "ok": None, "detail": ""}
+                        "ok": None, "detail": ""})
             if start_thread:
                 threading.Thread(target=self._background_warmup,
                                  name="tora-warmup",
@@ -1472,7 +2219,8 @@ class ToraDriver:
                       solve_mode: str = "lp",
                       submodule: str | None = None,
                       from_node: int = 1,
-                      to_node: int | None = None) -> dict:
+                      to_node: int | None = None,
+                      ip_output_option: str = "Automated B&B") -> dict:
         """Full flow for one LP problem file. Returns parsed solution.
 
         With stop_at_output=True the flow stops on the output screen
@@ -1507,12 +2255,23 @@ class ToraDriver:
         Validation then parses the file as IPProblem.
         """
         self._require_windows()
+        # Opus #11 Q4(c): per-solve record of OK-dismissed dialogs
+        # and of expected dialogs answered (Save? -> No).
+        self._dialogs_dismissed = []
+        self._dialogs_answered = []
         app = self.launch()
         try:
-            return self._solve_lp_file_open(app, problem_path, timeout,
-                                            stop_at_output, stop_at_input,
-                                            module, validate, solve_mode,
-                                            submodule, from_node, to_node)
+            result = self._solve_lp_file_open(app, problem_path, timeout,
+                                              stop_at_output, stop_at_input,
+                                              module, validate, solve_mode,
+                                              submodule, from_node, to_node,
+                                              ip_output_option)
+            if isinstance(result, dict):
+                result["dialogs_dismissed"] = list(
+                    self._dialogs_dismissed)
+                result["dialogs_answered"] = list(
+                    self._dialogs_answered)
+            return result
         finally:
             if not stop_at_output and not stop_at_input:
                 self.close()
@@ -2146,7 +2905,8 @@ class ToraDriver:
                             solve_mode: str = "lp",
                             submodule: str | None = None,
                             from_node: int = 1,
-                            to_node: int | None = None) -> dict:
+                            to_node: int | None = None,
+                            ip_output_option: str = "Automated B&B") -> dict:
         try:
             main = app.window(title_re=f".*{re.escape(MAIN_MENU_TITLE)}.*")
             self._wait_form_idle(main)  # let the menu bar settle after launch
@@ -2370,9 +3130,38 @@ class ToraDriver:
                                           class_name="ThunderRT6FormDC")
                         # Label5 coords were computed BEFORE the radio
                         # click (round 7b) -- the option buttons are
-                        # not enumerable after the click, so no
-                        # lookup happens here anymore.
+                        # not enumerable after the click on the OLD
+                        # form, so no lookup happened here anymore.
+                        # Case 17 v4 (vis-transport): that left both
+                        # attempts clicking STALE pre-click screen
+                        # coords at whatever form "^TORA " resolves
+                        # to — the radio click REPLACES the main
+                        # form, so the stale coords can point at
+                        # empty space on the new form (both attempts
+                        # produced no Open dialog, mouse.click
+                        # included). Re-ask the coords LIVE from the
+                        # CURRENT form's option-button rects before
+                        # every attempt (same live re-ask as the
+                        # silent driver's Fix 19) and post to the
+                        # form that owns those rects; fall back to
+                        # the pre-click coords only when no live
+                        # rect appears.
                         x, y = label5_x, label5_y
+                        label5_form = None
+                        _live_form, _live_rects = (
+                            self._win32_option_button_rects(timeout=2.0))
+                        if _live_rects:
+                            _l, _lb_top, _lb_right, _lb_bottom = max(
+                                _live_rects, key=lambda r: r[1])
+                            x = _lb_right + 100
+                            y = (_lb_top + _lb_bottom) // 2
+                            label5_form = _live_form
+                            self.log(f"attempt {attempt_no}: Label5 "
+                                     f"coords re-asked live: ({x}, {y})")
+                        else:
+                            self.log(f"attempt {attempt_no}: no live "
+                                     "option-button rects; using "
+                                     f"pre-click coords ({x}, {y})")
                         from pywinauto import mouse
                         # Posted mouse messages first (SPEED round 7):
                         # VB6 hit-tests its windowless labels itself,
@@ -2383,7 +3172,8 @@ class ToraDriver:
                         # unavailable; the dialog poll below retries
                         # with a real mouse click if the post did not
                         # open the dialog.
-                        posted = self._post_label5_click(None, x, y)
+                        posted = self._post_label5_click(label5_form,
+                                                         x, y)
                         if not posted:
                             mouse.click(coords=(x, y))
                         self.log(f"attempt {attempt_no}: clicked Label5 at "
@@ -2576,6 +3366,7 @@ class ToraDriver:
                     if no_hwnd:
                         win32gui.PostMessage(no_hwnd, 0x00F5, 0, 0)
                         self.log("answered Save? with No (win32 BM_CLICK)")
+                        self._dialogs_answered.append("Save?: No")
                         answered = True
                 except Exception as e_save:
                     self.log(f"Save? win32 answer failed: {e_save!r}")
@@ -2597,6 +3388,7 @@ class ToraDriver:
                         dlg.child_window(title="No",
                                          control_type="Button").click_input()
                         self.log("answered Save? with No (UIA fallback)")
+                        self._dialogs_answered.append("Save?: No")
                         answered = True
                     except Exception as e_uia:
                         self.log("Save? dialog found but no 'No' button "
@@ -2694,6 +3486,9 @@ class ToraDriver:
             # run 46695408217: "Automated B&B" -> print file holds the
             # OPTIMAL SOLUTION). The ComboBox is auto_id 15 -- never
             # search it by title (50 hidden frames share the title).
+            # ip_output_option is a real TORA choice (FASE-3-INTEGER
+            # §7): "Automated B&B" is the default; "User-guided B&B"
+            # opens the interactive B&B tree (Opus case 8 recon).
             if solve_mode == "ip":
                 try:
                     out_form_ip = app.window(
@@ -2703,9 +3498,10 @@ class ToraDriver:
                         found_index=0)
                     combo.wait("visible", timeout=10)
                     if not self._select_combo_win32(combo,
-                                                    "Automated B&B"):
-                        combo.select("Automated B&B")
-                    self.log("selected Automated B&B output option")
+                                                    ip_output_option):
+                        combo.select(ip_output_option)
+                    self.log(f"selected {ip_output_option!r} "
+                             f"output option")
                 except Exception as e_cb:
                     self.log(f"IP output-option select failed: {e_cb!r}")
                 self._wait_form_idle(locals().get("out_form_ip"))
@@ -2908,8 +3704,9 @@ class ToraDriver:
             raise ToraGuiStepError("solve-lp", repr(e)) from e
 
     def _printer_ready_fast(self, txt_path: str) -> bool:
-        """True when ToraTextOut already exists, is the default, and
-        points at txt_path -- checked via win32print, no subprocess.
+        """True when this driver's printer already exists, is the
+        default, and points at txt_path -- checked via win32print,
+        no subprocess.
 
         One GetDefaultPrinter + one GetPrinter call: milliseconds,
         where the full PowerShell setup costs ~8.8 s (6 subprocess
@@ -2921,9 +3718,9 @@ class ToraDriver:
         except ImportError:
             return False
         try:
-            if win32print.GetDefaultPrinter() != PRINT_PRINTER_NAME:
+            if win32print.GetDefaultPrinter() != self.printer_name:
                 return False
-            handle = win32print.OpenPrinter(PRINT_PRINTER_NAME)
+            handle = win32print.OpenPrinter(self.printer_name)
             try:
                 info = win32print.GetPrinter(handle, 2)
             finally:
@@ -2931,6 +3728,27 @@ class ToraDriver:
             return info.get("pPortName") == txt_path
         except Exception:
             return False
+
+    def remove_file_printer(self) -> None:
+        """Best-effort removal of this driver's (per-call) printer
+        + file port. No-op for the shared default printer and on
+        non-Windows; never raises. The MCP server calls this after
+        a solve so per-call printers do not accumulate on the
+        machine (one per call otherwise)."""
+        if not is_windows() or self.printer_name == PRINT_PRINTER_NAME:
+            return
+        try:
+            txt_path = os.path.join(self.workdir, "tora-out.txt")
+            ps = ("Remove-Printer -Name "
+                  f"'{self.printer_name}' -ErrorAction SilentlyContinue; "
+                  "Remove-PrinterPort -Name "
+                  f"'{txt_path}' -ErrorAction SilentlyContinue")
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=30)
+            _PRINTER_READY_CACHE.pop((self.printer_name, txt_path), None)
+        except Exception as e:
+            self.log(f"remove_file_printer {self.printer_name!r} "
+                     f"failed (ignored): {e!r}")
 
     def _background_warmup(self) -> None:
         """Background warm-up thread (SPEED round 7, Windows only).
@@ -2945,23 +3763,37 @@ class ToraDriver:
         that sees the event also sees the outcome.
         """
         txt_path = os.path.join(self.workdir, "tora-out.txt")
-        try:
-            from pywinauto import Desktop
-            Desktop(backend="uia")
-            self.log("background UIA warm-up done")
-        except Exception as e:
-            self.log(f"background UIA warm-up failed: {e!r}")
+        flight_key = (self.printer_name, txt_path)
+        # Case 17 (v3 battery): the long-lived launcher process
+        # grows ~4 kernel handles per solve. The UIA warmup below
+        # is the prime suspect — it spins up COM/UIAutomation
+        # infrastructure in EVERY process that constructs a driver,
+        # including the launcher, which never drives GUI in-process
+        # (the e3 worker warms its own UIA in its own, short-lived
+        # process). warm_ui_automation=False skips it; the visible
+        # path still lazy-imports pywinauto on first GUI use.
+        # Case 17 v4: this MUST read self.warm_ui_automation — the
+        # bare name raised NameError here, the daemon thread died
+        # before setting the flight event, and every solve's
+        # _setup_file_printer() waited out the full flight timeout.
+        if self.warm_ui_automation:
+            try:
+                from pywinauto import Desktop
+                Desktop(backend="uia")
+                self.log("background UIA warm-up done")
+            except Exception as e:
+                self.log(f"background UIA warm-up failed: {e!r}")
         try:
             self._setup_file_printer_sync()
             ok, detail = True, ""
         except Exception as e:
             ok, detail = False, repr(e)
         with _PRINTER_SETUP_LOCK:
-            flight = _PRINTER_SETUP_FLIGHTS.get(txt_path)
+            flight = _PRINTER_SETUP_FLIGHTS.get(flight_key)
             if flight is None:
                 flight = {"event": threading.Event(),
                           "ok": None, "detail": ""}
-                _PRINTER_SETUP_FLIGHTS[txt_path] = flight
+                _registry_put(_PRINTER_SETUP_FLIGHTS, flight_key, flight)
             flight["ok"] = ok
             flight["detail"] = detail
             flight["event"].set()
@@ -2973,29 +3805,37 @@ class ToraDriver:
 
         Fast path first (cache + win32print re-verify, ms). Then
         wait on the background warm-up flight started at __init__
-        (120 s cap = the PowerShell timeout); a finished-OK flight
-        is re-verified via win32print before it is trusted. On
-        failure, timeout, or a failed re-verify, fall back to the
-        synchronous setup below -- the setup is idempotent, and a
-        re-run is safer than failing a solve on a warm-up thread
+        (60 s cap — the warm-up's PowerShell setup normally takes
+        ~9 s; 60 s is 6x headroom. Case 17 v4: this wait was
+        120 s AND the warm-up thread died with a NameError before
+        ever setting the event, so every cold-cache solve burned
+        the full wait. The flight event is set even when the
+        warm-up fails, so a wait that expires here means the
+        thread is genuinely stuck, not merely slow). A finished-OK
+        flight is re-verified via win32print before it is trusted.
+        On failure, timeout, or a failed re-verify, fall back to
+        the synchronous setup below -- the setup is idempotent, and
+        a re-run is safer than failing a solve on a warm-up thread
         that died. Returns the txt path. (SPEED round 7.)
         """
         txt_path = os.path.join(self.workdir, "tora-out.txt")
-        if _PRINTER_READY_CACHE.get(txt_path) and \
+        cache_key = (self.printer_name, txt_path)
+        if _PRINTER_READY_CACHE.get(cache_key) and \
                 self._printer_ready_fast(txt_path):
             self._file_printer_ready = True
             return txt_path
         with _PRINTER_SETUP_LOCK:
-            flight = _PRINTER_SETUP_FLIGHTS.get(txt_path)
+            flight = _PRINTER_SETUP_FLIGHTS.get(cache_key)
             if flight is None:
                 flight = {"event": threading.Event(),
                           "ok": None, "detail": ""}
-                _PRINTER_SETUP_FLIGHTS[txt_path] = flight
-        done = flight["event"].wait(timeout=120)
+                _registry_put(_PRINTER_SETUP_FLIGHTS, cache_key, flight)
+        done = flight["event"].wait(timeout=60)
         if done and flight["ok"]:
             if self._printer_ready_fast(txt_path):
                 self._file_printer_ready = True
-                _PRINTER_READY_CACHE[txt_path] = True
+                with _PRINTER_SETUP_LOCK:
+                    _registry_put(_PRINTER_READY_CACHE, cache_key, True)
                 return txt_path
             self.log("background printer setup reported OK but "
                      "win32print re-verify failed; retrying sync")
@@ -3004,7 +3844,7 @@ class ToraDriver:
                      f"({flight['detail']!r}); retrying sync")
         else:
             self.log("background printer setup timed out after "
-                     "120 s; retrying sync")
+                     "60 s; retrying sync")
         return self._setup_file_printer_sync()
 
     def _setup_file_printer_sync(self) -> str:
@@ -3038,16 +3878,21 @@ class ToraDriver:
         named Setup-Args step if the path is ever empty.
         """
         txt_path = os.path.join(self.workdir, "tora-out.txt")
-        if _PRINTER_READY_CACHE.get(txt_path) and \
+        cache_key = (self.printer_name, txt_path)
+        if _PRINTER_READY_CACHE.get(cache_key) and \
                 self._printer_ready_fast(txt_path):
             self._file_printer_ready = True
             return txt_path
 
         script = _PRINTER_SETUP_PS.replace(
+            "__PRINTER__", self.printer_name).replace(
             "__TXTPATH__", txt_path.replace("'", "''"))
+        # Case 17 v4: 60 s, down from 120 s — the setup normally
+        # takes ~9 s; a hung spooler must not eat the whole
+        # per-solve budget (the launcher kills the worker at 90 s).
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, timeout=60)
         out = (r.stdout + r.stderr)[:500]
         self.log(f"printer setup rc={r.returncode}: {out!r}")
         if r.returncode != 0 or "SETUP OK" not in r.stdout:
@@ -3058,8 +3903,9 @@ class ToraDriver:
                 "solve/setup-file-printer",
                 f"printer setup failed (rc={r.returncode}): {detail}")
         self._file_printer_ready = True
-        _PRINTER_READY_CACHE[txt_path] = True
-        self.log(f"file printer {PRINT_PRINTER_NAME} ready -> {txt_path}")
+        with _PRINTER_SETUP_LOCK:
+            _registry_put(_PRINTER_READY_CACHE, cache_key, True)
+        self.log(f"file printer {self.printer_name} ready -> {txt_path}")
         return txt_path
 
     def _win32_click_option2(self, main) -> int | None:
@@ -3320,7 +4166,8 @@ class ToraDriver:
 
 
     def _dismiss_modal_dialogs(self) -> list[str]:
-        """Click OK on any modal #32770 dialog owned by the TORA process.
+        """OK-dismiss KNOWN informational #32770 dialogs owned by
+        the TORA process; FAIL on unknown ones (Opus #11 Q4).
 
         TORA pops informational dialogs that block the output
         screen's buttons while open -- e.g. Network's #32770
@@ -3329,11 +4176,29 @@ class ToraDriver:
         can appear AFTER the All Iterations click, so a single
         pre-print dismissal can miss it; _read_print_output calls
         this before the click and again on a no-file retry.
-        Only buttons literally titled "OK" are clicked, and only
-        on #32770 windows owned by the TORA process. Win32-only;
-        never raises. Returns the titles dismissed.
+        Only dialogs whose title is in
+        KNOWN_INFORMATIONAL_DIALOG_TITLES are OK-dismissed, and
+        only on #32770 windows owned by the TORA process.
+        Foreign #32770 windows are left alone (not ours to
+        dismiss). When the TORA process is untracked
+        (self.proc is None) ownership cannot be verified at all,
+        so every #32770 fails with a dump instead of being
+        dismissed (Q4 audit #2).
+        "Open" / "Save?" are left alone (dedicated handlers own
+        them). ANY other TORA-owned #32770 raises ToraGuiStepError
+        with a dump (title + child texts) -- it is never silently
+        dismissed, and "Open FileSave As Warning" is never
+        answered with an automatic overwrite confirmation.
+        Win32-only. Returns the titles dismissed (also appended
+        to self._dialogs_dismissed for the solve result).
         """
         dismissed: list[str] = []
+        # Exceptions raised inside an EnumWindows callback do not
+        # reliably propagate (pywin32 may swallow them), so an
+        # unknown dialog is recorded here and raised AFTER the
+        # enumeration returns -- never lost, never silently
+        # dismissed.
+        unknown: list[tuple[str, list[str]]] = []
         try:
             import win32gui
         except ImportError:  # noqa: BLE001
@@ -3347,20 +4212,55 @@ class ToraDriver:
                         return True
                     import win32process
                     _, wpid = win32process.GetWindowThreadProcessId(hwnd)
-                    if pid is not None and wpid != pid:
-                        return True
                     title = win32gui.GetWindowText(hwnd)
+                    texts: list[str] = []
 
                     def _child(ch, _2):
                         try:
-                            if win32gui.GetWindowText(ch) in ("OK", "&OK"):
-                                win32gui.PostMessage(ch, 0x00F5, 0, 0)
-                                dismissed.append(title or "#32770")
+                            t = win32gui.GetWindowText(ch)
+                            if t:
+                                texts.append(t)
                         except Exception:  # noqa: BLE001
                             pass
                         return True
 
                     win32gui.EnumChildWindows(hwnd, _child, None)
+                    if pid is None:
+                        # Q4 audit #2: the TORA process is untracked,
+                        # so ownership CANNOT be verified -- fail
+                        # with a dump instead of dismissing a dialog
+                        # that may belong to another process.
+                        unknown.append((title, texts + [
+                            "(ownership unverified: TORA process "
+                            "not tracked)"]))
+                        return True
+                    if wpid != pid:
+                        # Foreign dialog (e.g. a lingering rundll32
+                        # "Printers" window): not ours to dismiss
+                        # and not modal to TORA -- leave it alone.
+                        return True
+                    action = _dialog_action(title)
+                    if action == "ignore":
+                        return True
+                    if action == "fail":
+                        unknown.append((title, texts))
+                        return True
+                    # Known informational: click its OK button.
+                    clicked = False
+
+                    def _click_ok(ch, _2):
+                        nonlocal clicked
+                        try:
+                            if win32gui.GetWindowText(ch) in ("OK", "&OK"):
+                                win32gui.PostMessage(ch, 0x00F5, 0, 0)
+                                clicked = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return True
+
+                    win32gui.EnumChildWindows(hwnd, _click_ok, None)
+                    if clicked:
+                        dismissed.append(title or "#32770")
                 except Exception:  # noqa: BLE001
                     pass
                 return True
@@ -3370,6 +4270,13 @@ class ToraDriver:
             pass
         if dismissed:
             self.log(f"dismissed modal dialog(s): {dismissed}")
+            self._dialogs_dismissed.extend(dismissed)
+        if unknown:
+            title, texts = unknown[0]
+            raise ToraGuiStepError(
+                "solve/print-to-file",
+                f"unknown modal dialog (not dismissed): {title!r}: "
+                f"{' | '.join(texts) if texts else '(no text)'}")
         return dismissed
 
     def _click_print_and_wait(self, out_form,
