@@ -1,0 +1,14 @@
+# Line endings: text files are ALWAYS LF, on every platform.
+# bridge/verify_code_sha.py pins the exact bytes of every file
+# listed in bridge/SHA-MANIFEST-PUBLIC.json; a Windows checkout
+# with core.autocrlf=true converts LF -> CRLF and EVERY pinned
+# file mismatches (battery v6 wave 1 in the private proof repo:
+# all 28 runs failed at the SHA step for exactly this reason).
+# These attributes force LF checkouts so the pinned SHAs match
+# `git hash-object` byte-for-byte. Scoped to text files only:
+# the repo holds no binaries (TORA itself is never in here).
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+.gitattributes text eol=lf
