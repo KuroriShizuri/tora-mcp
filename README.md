@@ -62,9 +62,14 @@ recomputation:
 | Network — Max Flow | Value 14 (N1→N2 4, N1→N3 10, N2→N4 4, N3→N4 10) |
 | Queuing Analysis | M/M/1, λ = 2, μ = 3: Ls = 2.0, Lq = 1.33333, Ws = 1.0, Wq = 0.66667 |
 
-- Local test suite: **309 tests passing (1 skipped)**
-  (`python -m pytest bridge/test_*.py -q`, including parser
-  tests on real TORA print files in `bridge/test-fixtures/`).
+- Local test suite: **321 tests passing (16 skipped)** in a clean
+  clone of this repo (`python -m pytest bridge -q`; the 16 skipped
+  are 1 Windows-only test, 4 that need the local venv, and 11
+  that read fixtures from the private proof workspace — including
+  parser tests on real TORA print files in
+  `bridge/test-fixtures/`). In the private workspace the same
+  suite reports **339 passing (1 skipped)** — the extra tests
+  read the live proof-run fixtures there.
 - MCP end-to-end through the **silent default**: **11/11 checks
   green** via a real MCP SDK client on Windows — all 9 tools
   (`list_modules`, `solve_game`, `solve_integer_programming`,
@@ -75,13 +80,14 @@ recomputation:
   (LP 27.2 s cold, IP 14.2 s, Transport 14.7 s, Game 13.1 s,
   Network 12.2 s, Queuing 12.6 s), 6/6 solves stayed blind,
   **0 steals on blind runs**, 0.0 s flash.
-- Endurance (case 17 v6, run 47070548010, 2026-12-03):
+- Endurance (case 17 v6r8r2, run 47105975202, 2026-12-03):
   **200/200 sequential solves passed** on the silent default —
   0 steals on blind runs, fallback rate 0, 0 blind errors,
-  0.0 s flash, per-solve median 17.62 s / p95 22.69 s /
-  min 13.55 s / max 26.72 s, p95 drift -0.063, kill trials 5/5,
+  0.0 s flash, per-solve median 18.59 s / p95 23.22 s /
+  min 14.56 s / max 33.64 s, p95 drift +0.043 (first 50 solves
+  23.14 s, last 50 solves 24.14 s), kill trials 5/5,
   handle total 147→191 with steady-state tail growth 0.0
-  (post-warmup baseline 188), USER 0 (GDI not recorded in v6).
+  (post-warmup baseline 188).
 - Real-world case: a 3-source × 11-destination AMDK distribution
   problem from a published journal (10,275 dus, dummy column,
   Big-M 10,000) solved to the journal optimum **Rp1,631,128**,
@@ -212,6 +218,13 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
 - GUI automation is inherently fragile (window titles, timing,
   TORA version). The driver logs every step and fails loudly with
   the step name; it never silently guesses.
+- **Known flake — `dialog-commit` timeout:** when many solves run
+  in parallel (observed 2 of 10 sub-solves timing out with 12
+  Windows runners at once), a solve can fail with a `TimeoutError`
+  at the `dialog-commit` step, before TORA even starts solving.
+  It is a runner-timing flake, not a wrong answer — re-running
+  the same solve on the same code succeeds with 0 timeouts. If
+  you see it, just retry the solve.
 - **User-guided B&B (IP):** node choices use PostMessage to the
   grid hwnd with coordinates derived from the runtime RECT.
   Every choice must be verified by TORA state (caption, dialog,
@@ -248,7 +261,7 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
 | `bridge/tora_silent.py` | Silent driver (default): hidden-desktop worker + P2 keystrokes, 0 steals on blind runs |
 | `bridge/tora_problem.py` | Problem models + TORA-format file reader/writer (LP, IP, Transport, Game, Network, Queuing) |
 | `bridge/test_windows.py` | End-to-end Windows test (Reddy Mikks, z = 21) |
-| `bridge/test_*.py` | Local test suite (309 tests passing, 1 skipped) |
+| `bridge/test_*.py` | Local test suite (321 tests passing, 16 skipped in a clean clone) |
 | `bridge/test-fixtures/` | Real TORA print files used by the parser tests |
 | `bridge/test-template.txt` | Reddy Mikks problem file (known solution) |
 | `bridge/setup-windows.ps1` | One-click Windows setup |
