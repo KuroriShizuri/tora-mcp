@@ -8,9 +8,10 @@ for the LP cases an AI agent will actually meet:
   INFEASIBLE — contradictory constraints (expect status infeasible)
   UNBOUNDED  — maximize with an unbounded direction (expect unbounded)
   SIZE3      — 3 vars, 3 constraints (expect x=1,2,3, z=6)
-  INTFLAG    — 1 var with the integer flag "y" (OBSERVED ONLY:
-               z=1.5 means the LP module ignores the flag,
-               z=1.0 means it respects it)
+  INTFLAG    — 1 var with the integer flag "y" (ASSERTED: the LP
+               module IGNORES the flag -- z=1.5, the fractional LP
+               optimum; z=1.0 would mean it respects it. Proven in
+               v5w3 and documented for Opus #11 A2.)
 
 Each case is built from structured data (tora_problem.py), opened
 in the REAL TORA through the GUI, solved, and read from TORA's own
@@ -118,25 +119,40 @@ EXPECT = {
     "UNBOUNDED": {"status": "unbounded"},
     "SIZE3": {"status": "optimal", "z": 6.0,
               "vars": {"A": 1.0, "B": 2.0, "C": 3.0}},
-    "INTFLAG": None,  # observed only, no assertion
+    "INTFLAG": {"status": "optimal", "z": 1.5, "vars": {"X": 1.5}},
     "INTFLAG_N": {"status": "optimal", "z": 1.5, "vars": {"X": 1.5}},
-    # INTFLAG_2VAR observed only: z=1.5 means the LP module ignores
-    # the "y" flag (LP optimum x1=1.5, x2=0); z=2.0 means it respects
-    # it (x1=1 integer, x2=1).
-    "INTFLAG_2VAR": None,
+    # INTFLAG_2VAR ASSERTED (Opus #11 A2) on the plain LP optimum
+    # z=3.0 at X=0, Y=3 (max X+Y s.t. 2X+Y<=3). NOTE: this case
+    # does NOT discriminate flag behavior -- (0,3) is integer, so
+    # the flag-respecting optimum is ALSO z=3.0 (an earlier
+    # comment wrongly claimed z=2.0 at X=1, Y=1). The proof that
+    # the LP module IGNORES the "y" flag rests on INTFLAG vs
+    # INTFLAG_N: flag "y" and flag "n" give the same fractional
+    # z=1.5, while the flag-respecting optimum would be z=1.0.
+    # The "y" flag only takes effect in the IP module (type 5).
+    "INTFLAG_2VAR": {"status": "optimal", "z": 3.0,
+                     "vars": {"X": 0.0, "Y": 3.0}},
 }
 
 
 def check_case(name: str, outcome: dict) -> dict:
     """Compare one outcome with its expectation.
 
-    Returns {"pass": True/False/None, "note": str}. None means
-    "observed, no assertion" (INTFLAG).
+    Returns {"pass": True/False/None, "note": str,
+    "expected": dict}. None means "observed, no assertion" --
+    no case uses it anymore (Opus #11 A2: INTFLAG /
+    INTFLAG_2VAR are asserted on the proven flag-ignoring
+    behavior); the branch is kept defensively. The "expected"
+    value is recorded in the result so RESULTS.json is
+    self-verifying (the extractor prints it; without it the
+    evidence trail needs the probe source to check the
+    assertion happened).
     """
     expect = EXPECT[name]
     if not outcome.get("solved"):
         return {"pass": False,
-                "note": f"failed at {outcome.get('step', '?')}"}
+                "note": f"failed at {outcome.get('step', '?')}",
+                "expected": expect}
     sol = outcome.get("solution", {})
     if expect is None:
         return {"pass": None,
@@ -145,18 +161,22 @@ def check_case(name: str, outcome: dict) -> dict:
     if sol.get("status") != expect["status"]:
         return {"pass": False,
                 "note": f"status {sol.get('status')}, "
-                        f"expected {expect['status']}"}
+                        f"expected {expect['status']}",
+                "expected": expect}
     if "z" in expect:
         z = sol.get("objective_value")
         if z is None or abs(z - expect["z"]) > 1e-6:
             return {"pass": False,
-                    "note": f"z={z}, expected {expect['z']}"}
+                    "note": f"z={z}, expected {expect['z']}",
+                    "expected": expect}
         for k, v in expect["vars"].items():
             got = sol.get("variables", {}).get(k)
             if got is None or abs(got - v) > 1e-6:
                 return {"pass": False,
-                        "note": f"{k}={got}, expected {v}"}
-    return {"pass": True, "note": "matches expectation"}
+                        "note": f"{k}={got}, expected {v}",
+                        "expected": expect}
+    return {"pass": True, "note": "matches expectation",
+            "expected": expect}
 
 
 def render_manifest(results: list[dict]) -> str:
@@ -266,7 +286,9 @@ def main() -> int:
         baseline.get("solution", {}).get("objective_value") == 21.0 and
         baseline.get("solution", {}).get("variables")
         == {"Exterior": 3.0, "Interior": 1.5},
-        "note": "baseline must be z=21, x=3/1.5"}
+        "note": "baseline must be z=21, x=3/1.5",
+        "expected": {"status": "optimal", "z": 21.0,
+                     "vars": {"Exterior": 3.0, "Interior": 1.5}}}
     results.append(baseline)
     save(results)
     if baseline["check"]["pass"] is not True:
@@ -281,7 +303,12 @@ def main() -> int:
                  if r["check"]["pass"] is False)
     print(f"\nDONE: {n_pass} pass, {n_fail} fail, "
           f"{len(results) - 1 - n_pass - n_fail} observed")
-    return 0
+    # Fail the run when any case failed: the workflow step must
+    # go red, not green with a failed check inside RESULTS.json
+    # (before this fix main() returned 0 unconditionally and the
+    # extractor did not fail on nfail either -- a failed visible
+    # check could have shipped as "green").
+    return 0 if n_fail == 0 else 1
 
 
 if __name__ == "__main__":
