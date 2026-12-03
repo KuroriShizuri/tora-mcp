@@ -62,18 +62,26 @@ recomputation:
 | Network — Max Flow | Value 14 (N1→N2 4, N1→N3 10, N2→N4 4, N3→N4 10) |
 | Queuing Analysis | M/M/1, λ = 2, μ = 3: Ls = 2.0, Lq = 1.33333, Ws = 1.0, Wq = 0.66667 |
 
-- Local test suite: **87 tests, all passing**
-  (`python -m unittest discover -s bridge -p "test_*.py"`,
-  including parser tests on real TORA print files in
-  `bridge/test-fixtures/`).
-- MCP end-to-end: **11/11 checks green** via a real MCP SDK client
-  on Windows — all 9 tools (`list_modules`, `solve_game`,
-  `solve_integer_programming`, `solve_linear_programming`,
-  `solve_network`, `solve_queuing`, `solve_transportation`,
-  `tora_status`, `write_lp_file`) — every solve returning the
-  correct, validated answer. Latest run 46808097517 finished in
-  **62.3 seconds total**, about **8–18 seconds per solve**
-  (LP slowest at 18.3 s, Transport fastest at 8.0 s).
+- Local test suite: **309 tests passing (1 skipped)**
+  (`python -m pytest bridge/test_*.py -q`, including parser
+  tests on real TORA print files in `bridge/test-fixtures/`).
+- MCP end-to-end through the **silent default**: **11/11 checks
+  green** via a real MCP SDK client on Windows — all 9 tools
+  (`list_modules`, `solve_game`, `solve_integer_programming`,
+  `solve_linear_programming`, `solve_network`, `solve_queuing`,
+  `solve_transportation`, `tora_status`, `write_lp_file`) —
+  every solve returning the correct, validated answer. Latest
+  silent run 46920700533 finished in **109.1 seconds total**
+  (LP 27.2 s cold, IP 14.2 s, Transport 14.7 s, Game 13.1 s,
+  Network 12.2 s, Queuing 12.6 s), 6/6 solves stayed blind,
+  **0 steals on blind runs**, 0.0 s flash.
+- Endurance (case 17 v6, run 47070548010, 2026-12-03):
+  **200/200 sequential solves passed** on the silent default —
+  0 steals on blind runs, fallback rate 0, 0 blind errors,
+  0.0 s flash, per-solve median 17.62 s / p95 22.69 s /
+  min 13.55 s / max 26.72 s, p95 drift -0.063, kill trials 5/5,
+  handle total 147→191 with steady-state tail growth 0.0
+  (post-warmup baseline 188), USER 0 (GDI not recorded in v6).
 - Real-world case: a 3-source × 11-destination AMDK distribution
   problem from a published journal (10,275 dus, dummy column,
   Big-M 10,000) solved to the journal optimum **Rp1,631,128**,
@@ -204,6 +212,31 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
 - GUI automation is inherently fragile (window titles, timing,
   TORA version). The driver logs every step and fails loudly with
   the step name; it never silently guesses.
+- **User-guided B&B (IP):** node choices use PostMessage to the
+  grid hwnd with coordinates derived from the runtime RECT.
+  Every choice must be verified by TORA state (caption, dialog,
+  or print), and any mismatch ends in an error, never a silent
+  continuation. Proven only for trees whose branching is decided
+  at levels 0–1; a problem needing a level ≥ 2 click, or an
+  assumed branch the print does not confirm, returns an explicit
+  `unsupported` / `unverified` error — never a partial tree as a
+  success. Documented example (Opus #12): case 8 x2-first leaves
+  N31 (z=23.33 above the incumbent 23.0) unexpanded, so the driver
+  returns `unsupported` — the complete tree has 7 nodes and needs a
+  level-2 click, outside scope. (The x1-first order closes at
+  5 nodes and is the proven case.)
+- **Laptop-only (not proven on the runner):** multitasking by a
+  real person; Win11 client build; lock/sleep/RDP/UAC; display
+  scaling 125%/150%/200% (a guided-loop-specific risk — geometry
+  is measured at 100%); resolutions other than 1024x768,
+  multi-monitor, other TORA window sizes/positions;
+  high-contrast themes or non-default system fonts; Windows 10;
+  standard non-admin accounts; spooler/printer toasts;
+  third-party antivirus; a real user default printer; system
+  locale with reboot (only the user locale `id-ID` was tested).
+  Only the TORA 2006 build with SHA-256
+  `9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`
+  is supported.
 
 ## Layout
 
@@ -212,15 +245,36 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
 | `bridge/tora_mcp_server.py` | MCP server (stdio), 9 tools |
 | `bridge/tora_cli.py` | Bash CLI wrapper |
 | `bridge/tora_driver.py` | Windows driver: launch TORA, drive the GUI, parse + validate output |
+| `bridge/tora_silent.py` | Silent driver (default): hidden-desktop worker + P2 keystrokes, 0 steals on blind runs |
 | `bridge/tora_problem.py` | Problem models + TORA-format file reader/writer (LP, IP, Transport, Game, Network, Queuing) |
 | `bridge/test_windows.py` | End-to-end Windows test (Reddy Mikks, z = 21) |
-| `bridge/test_*.py` | Local test suite (87 tests) |
+| `bridge/test_*.py` | Local test suite (309 tests passing, 1 skipped) |
 | `bridge/test-fixtures/` | Real TORA print files used by the parser tests |
 | `bridge/test-template.txt` | Reddy Mikks problem file (known solution) |
 | `bridge/setup-windows.ps1` | One-click Windows setup |
 | `bridge/configs/` | MCP client configs (Claude Code, Codex, Pi, OpenCode) |
 | `bridge/probe_*.py` | The black-box probe scripts used to map TORA's behaviour |
+| `bridge/gen_sha_manifest.py` | Regenerates the SHA manifests (private + `--public`) |
+| `bridge/verify_code_sha.py` | Verifies bridge files against a SHA manifest |
+| `bridge/SHA-MANIFEST.json` | Frozen evidence record from the private proof repo (137 files) — a record here, not a gate (see below) |
+| `bridge/SHA-MANIFEST-PUBLIC.json` | Pins exactly the 47 bridge files pushed to this repo — verifiable here (see below) |
 | `bridge/experiments/` | Black-box experiment records and file-format variants |
+
+## Verifying the pushed code
+
+- `bridge/SHA-MANIFEST-PUBLIC.json` pins exactly the 47 bridge
+  files pushed to this repo. Verify them from the repo root with
+  `python bridge/verify_code_sha.py --manifest
+  bridge/SHA-MANIFEST-PUBLIC.json --allow-extra` — every pinned
+  file must match its recorded blob. `--allow-extra` is needed
+  because this repo also holds older bridge files from before
+  this push, which the public manifest does not cover; those are
+  covered by git history, not by this manifest.
+- `bridge/SHA-MANIFEST.json` is the frozen evidence record from
+  the private proof repo (137 files, including files deliberately
+  not pushed here). It is a record in this repo, not a gate:
+  running the verifier against it here FAILS by design, because
+  the private files it pins are absent.
 
 ## License
 
