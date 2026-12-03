@@ -37,6 +37,7 @@ from probe_infeasible_screen import render_manifest as \
     render_infeasible_manifest  # noqa: E402
 from probe_infeasible_screen import screen_summary  # noqa: E402
 from probe_lp_general import build_cases, check_case  # noqa: E402
+from probe_ip_solve import check_case as check_case_ip  # noqa: E402
 from probe_transport_grid import MODULE as TRANSPORT_MODULE  # noqa: E402
 from probe_transport_grid import build_transport_file, grid_dims  # noqa: E402
 from tora_problem import LPConstraint, LPProblem  # noqa: E402
@@ -187,6 +188,21 @@ class TestCli(unittest.TestCase):
         self.assertEqual(obj["status"], "unsupported_platform")
         self.assertIn("problem_file", obj)
 
+    def test_solve_lp_visible_flag_refuses_honestly_on_linux(self):
+        r = self._run("solve-lp", "--file", TEMPLATE, "--json", "--visible")
+        self.assertNotEqual(r.returncode, 0)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["status"], "unsupported_platform")
+        self.assertIn("problem_file", obj)
+
+    def test_solve_help_mentions_silent_flags(self):
+        r = self._run("solve-lp", "--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--visible", r.stdout)
+        self.assertIn("--strategy", r.stdout)
+        self.assertIn("--menu-mech", r.stdout)
+        self.assertIn("default is silent", r.stdout)
+
 
 class TestDriverGuard(unittest.TestCase):
     def test_solve_raises_on_linux(self):
@@ -260,6 +276,55 @@ class TestMcpServer(unittest.TestCase):
             return True
 
         self.assertTrue(asyncio.run(run()))
+
+
+@unittest.skipUnless(os.path.isfile(VENV_PY), "venv python with mcp SDK missing")
+class TestMcpSilentSwitch(unittest.TestCase):
+    """Silent is the default solve path (E3+P2); visible is opt-in.
+
+    Linux-safe: the platform check fires before any dispatch, so
+    both modes refuse honestly here. Windows proof is the GH MCP
+    e2e run (silent default) + one visible-mode call.
+    """
+
+    def test_solve_tools_have_silent_default_true(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "venv", "lib",
+                                        "python3.12", "site-packages"))
+        import inspect
+        import tora_mcp_server as m
+        for name in ("solve_linear_programming",
+                     "solve_integer_programming", "solve_transportation",
+                     "solve_game", "solve_network", "solve_queuing"):
+            sig = inspect.signature(getattr(m, name))
+            self.assertIn("silent", sig.parameters, name)
+            self.assertIs(sig.parameters["silent"].default, True, name)
+
+    def test_solve_lp_refuses_honestly_both_modes(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "venv", "lib",
+                                        "python3.12", "site-packages"))
+        import tora_mcp_server as m
+        with tempfile.TemporaryDirectory() as d:
+            old = os.environ.get("TORA_WORKDIR")
+            os.environ["TORA_WORKDIR"] = d
+            try:
+                for silent in (True, False):
+                    res = m.solve_linear_programming(silent=silent, **REDDY)
+                    self.assertEqual(res["status"], "unsupported_platform")
+                    self.assertIn("problem_file", res)
+            finally:
+                if old is None:
+                    del os.environ["TORA_WORKDIR"]
+                else:
+                    os.environ["TORA_WORKDIR"] = old
+
+    def test_tora_status_reports_silent_default(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "venv", "lib",
+                                        "python3.12", "site-packages"))
+        import tora_mcp_server as m
+        st = m.tora_status()
+        self.assertEqual(st["default_solve"], "silent")
+        self.assertEqual(st["silent_strategy"], "e3")
+        self.assertEqual(st["silent_menu_mech"], "p2")
 
 
 PRINT_FIXTURE = os.path.join(HERE, "test-fixtures",
@@ -420,11 +485,14 @@ class TestLPGeneral(unittest.TestCase):
         out = self._solved(status="unbounded", z=None, variables={})
         self.assertTrue(check_case("UNBOUNDED", out)["pass"])
 
-    def test_intflag_observed_not_asserted(self):
+    def test_intflag_asserted_ignores_flag(self):
+        # Opus #11 A2: INTFLAG is asserted now (z=1.5 proves the
+        # LP module ignores the "y" flag); z=1.0 would mean it
+        # respects it.
         out = self._solved(z=1.5, variables={"X": 1.5})
-        check = check_case("INTFLAG", out)
-        self.assertIsNone(check["pass"])
-        self.assertIn("1.5", check["note"])
+        self.assertTrue(check_case("INTFLAG", out)["pass"])
+        out = self._solved(z=1.0, variables={"X": 1.0})
+        self.assertFalse(check_case("INTFLAG", out)["pass"])
 
     def test_not_solved_fails(self):
         out = {"solved": False, "step": "solve-lp/no-file-dialog"}
@@ -574,7 +642,9 @@ class TestFormatVariantsRound2(unittest.TestCase):
 
 
 class TestLPGeneralRound2(unittest.TestCase):
-    """INTFLAG_N / INTFLAG_2VAR expectations."""
+    """INTFLAG_N / INTFLAG_2VAR expectations (Opus #11 A2: the LP
+    module ignores the integer flag -- both arms are asserted
+    on the PROVEN behavior, z=1.5 / z=3.0)."""
 
     def _solved(self, status="optimal", z=0.0, variables=None):
         return {"solved": True, "solution": {
@@ -589,9 +659,51 @@ class TestLPGeneralRound2(unittest.TestCase):
         out = self._solved(z=1.0, variables={"X": 1.0})
         self.assertFalse(check_case("INTFLAG_N", out)["pass"])
 
-    def test_intflag_2var_observed_only(self):
-        out = self._solved(z=1.5, variables={"X": 1.5, "Y": 0.0})
-        self.assertIsNone(check_case("INTFLAG_2VAR", out)["pass"])
+    def test_intflag_y_ignores_flag(self):
+        # Flag "y" gives the same fractional optimum as "n".
+        out = self._solved(z=1.5, variables={"X": 1.5})
+        self.assertTrue(check_case("INTFLAG", out)["pass"])
+
+    def test_intflag_y_respecting_would_fail(self):
+        # z=1.0 is what a flag-respecting LP module would return.
+        out = self._solved(z=1.0, variables={"X": 1.0})
+        self.assertFalse(check_case("INTFLAG", out)["pass"])
+
+    def test_intflag_2var_asserted(self):
+        out = self._solved(z=3.0, variables={"X": 0.0, "Y": 3.0})
+        self.assertTrue(check_case("INTFLAG_2VAR", out)["pass"])
+
+    def test_intflag_2var_wrong_z_fails(self):
+        # A wrong value fails -- but NOTE this does NOT test flag
+        # behavior: (0,3) is integer, so the flag-respecting
+        # optimum of INTFLAG_2VAR is also z=3.0, not z=2.0
+        # (an earlier comment wrongly claimed z=2.0 at X=1,
+        # Y=1). The flag-ignoring proof is INTFLAG vs INTFLAG_N.
+        out = self._solved(z=2.0, variables={"X": 1.0, "Y": 1.0})
+        self.assertFalse(check_case("INTFLAG_2VAR", out)["pass"])
+
+    def test_check_case_records_expected(self):
+        # §B-2 audit fix: the asserted expectation must be in
+        # the result so RESULTS.json is self-verifying.
+        out = self._solved(z=1.5, variables={"X": 1.5})
+        chk = check_case("INTFLAG", out)
+        self.assertEqual(chk["expected"],
+                         {"status": "optimal", "z": 1.5,
+                          "vars": {"X": 1.5}})
+        bad = self._solved(z=1.0, variables={"X": 1.0})
+        self.assertEqual(check_case("INTFLAG", bad)["expected"],
+                         {"status": "optimal", "z": 1.5,
+                          "vars": {"X": 1.5}})
+
+    def test_ip_check_case_records_expected(self):
+        out = self._solved(z=20.0, variables={"Exterior": 4.0,
+                                              "Interior": 0.0})
+        chk = check_case_ip("REDDY-IP", out)
+        self.assertTrue(chk["pass"])
+        self.assertEqual(chk["expected"],
+                         {"status": "optimal", "z": 20.0,
+                          "vars": {"Exterior": 4.0,
+                                   "Interior": 0.0}})
 
 
 if __name__ == "__main__":
