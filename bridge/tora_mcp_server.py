@@ -9,6 +9,15 @@ Transport: stdio JSON-RPC (MCP). No HTTP server, no Cursor-specific
 anything — any Bash-based MCP client (Claude Code CLI, Codex CLI, Pi,
 OpenCode) can spawn it; see configs/ for examples.
 
+Solves run SILENT by default: the hidden-desktop worker (E3) +
+P2 closed-loop keystrokes — 8/8 modules correct, 0 focus steals,
+0.0 s flash, ~10-12 s/solve (GH runs 46913328613, 46914822280,
+46915407603). The TORA window never appears on the user's screen,
+so multitasking is never disturbed. Pass silent=false to a solve
+tool for the visible driver instead (debugging); the silent path
+itself retries once through the visible driver on blind failure,
+logged in the result's "silent" evidence key.
+
 Tools:
   solve_linear_programming  write LP file -> run REAL TORA.exe (Windows
                             GUI driver) -> parse Output Summary -> JSON.
@@ -34,12 +43,12 @@ Tools:
                             Proven by GAME-SOLVE4 (run 46773437829):
                             [[2,5],[1,3]] -> value 2.00, saddle (A1,B1).
   solve_network             same, for a Network model: MST (L1 7001,
-                            solve_mode="network", submodule "Spanning"),
+                            solve_mode="network", submodule "Minimal Spanning Tree"),
                             Shortest Route Floyd (L1 7002,
-                            solve_mode="shortest", submodule "Shortest",
+                            solve_mode="shortest", submodule "Shortest Route",
                             From/To picked on the output screen), and
                             Max Flow (L1 7004, solve_mode="flow",
-                            submodule "Flow", "Maximum flows" output
+                            submodule "Maximal Flow", "Maximum flows" output
                             option). Proven by NET-SOLVE4 (run
                             46773444052): 4 nodes -> length 6.00, edges
                             1-2/2-3/1-4; NETWORK-SHORTEST-SOLVE2 (run
@@ -71,7 +80,9 @@ Environment:
 from __future__ import annotations
 
 import os
+import secrets
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -83,14 +94,103 @@ from tora_driver import (  # noqa: E402
 from tora_problem import (GameProblem, IPProblem, LPConstraint,  # noqa: E402
                           LPProblem, NetworkProblem, QueuingProblem,
                           TransportProblem)
+from tora_silent import SilentToraDriver  # noqa: E402
 
 mcp = MCPServer("tora")
+
+# Default solve path: the PROVEN silent config — hidden-desktop worker
+# (E3) + P2 closed-loop keystrokes: 8/8 modules correct, 0 focus
+# steals, 0.0 s flash, ~10-12 s/solve (GH runs 46913328613,
+# 46914822280, 46915407603). The visible driver stays as the fallback
+# (silent=false) and as the silent module's own one automatic retry
+# on blind failure (logged inside the "silent" evidence key).
+SILENT_STRATEGY = "e3"
+SILENT_MENU_MECH = "p2"
+
+
+def _solve(path: str, module: str | None, solve_mode: str,
+           submodule: str | None = None, from_node: int = 1,
+           to_node: int | None = None, silent: bool = True,
+           workdir: str | None = None,
+           printer_name: str | None = None) -> dict:
+    """Run one solve: silent (default) or the visible driver.
+
+    module=None means LP: the visible driver elects "Linear
+    Programming" itself for module=None, while the silent driver
+    needs the name, so it gets it here. The returned dict is the
+    visible driver's parsed result, plus a "silent" evidence key
+    (strategy, per-step methods, seconds, steal count, fallback)
+    on the silent path.
+
+    Case 9 (v3 battery): `workdir` is the call's own fresh dir
+    and `printer_name` its own printer — concurrent solves must
+    share NEITHER, or they cross-contaminate silently (lp-B got
+    36.0 for a 26.0 problem; transport got 36.0 for 60.0). The
+    per-call printer is removed best-effort in the finally, once
+    the solve (and its worker) is done, so printers do not
+    accumulate on the machine.
+    """
+    wd = workdir or _workdir()
+    inner = None
+    try:
+        if silent:
+            # Log to stderr (never stdout: that is the MCP protocol
+            # pipe). Without this the blind-failure reason is swallowed
+            # by SilentToraDriver's no-op default log — run 46917578948
+            # fell back to visible on all six calls with no diagnosable
+            # reason anywhere.
+            driver = SilentToraDriver(workdir=wd,
+                                      strategy=SILENT_STRATEGY,
+                                      menu_mech=SILENT_MENU_MECH,
+                                      printer_name=printer_name,
+                                      log=lambda *a: print(
+                                          "[mcp-silent]", *a,
+                                          file=sys.stderr, flush=True))
+            inner = driver.driver
+            return driver.solve(path, module=module or "Linear Programming",
+                                solve_mode=solve_mode, submodule=submodule,
+                                from_node=from_node, to_node=to_node)
+        driver = ToraDriver(workdir=wd, printer_name=printer_name)
+        inner = driver
+        return driver.solve_lp_file(path, module=module,
+                                    solve_mode=solve_mode,
+                                    submodule=submodule, from_node=from_node,
+                                    to_node=to_node)
+    finally:
+        if inner is not None and printer_name is not None:
+            try:
+                inner.remove_file_printer()
+            except Exception:
+                pass
 
 
 def _workdir() -> str:
     d = os.environ.get("TORA_WORKDIR") or os.getcwd()
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def _call_workdir() -> str:
+    """Fresh per-call workdir under the base workdir (case 9).
+
+    Each MCP solve gets its own directory, so concurrent solves
+    never share tora-out.txt / problem files. The directory is
+    NOT deleted after the solve — it holds the evidence
+    (problem file + print copy) for the run.
+    """
+    return tempfile.mkdtemp(prefix="tora-call-", dir=_workdir())
+
+
+def _call_printer_name() -> str:
+    """Fresh per-call printer name (case 9).
+
+    Each MCP solve gets its own Generic / Text Only printer +
+    file port, so a concurrent solve's printer setup cannot
+    remove or re-point another solve's printer mid-solve (v3
+    case 9's transport 482: the shared printer was removed by a
+    concurrent setup). Removed best-effort after the solve.
+    """
+    return "ToraTextOut-" + secrets.token_hex(4)
 
 
 def _lp_from_args(title: str, sense: str, variables: list[str],
@@ -115,19 +215,25 @@ def solve_linear_programming(title: str, sense: str, variables: list[str],
                              lower_bounds: list[float] | None = None,
                              upper_bounds: list[str] | None = None,
                              integer_flags: list[str] | None = None,
-                             filename: str = "problem.txt") -> dict:
+                             filename: str = "problem.txt",
+                             silent: bool = True) -> dict:
     """Solve an LP with the REAL TORA (Windows GUI driver).
 
     Input: structured LP. Output: {"status", "objective_value",
     "variables", "raw_text", "problem_file"} from TORA's Output Summary.
-    On non-Windows: {"status": "unsupported_platform", ...} + the written
-    problem file path. Never computes a solution itself.
+    Silent by default (hidden-desktop worker, 0 focus steals, ~10-12 s);
+    pass silent=false for the visible driver (its window opens on the
+    user's screen). On non-Windows: {"status": "unsupported_platform",
+    ...} + the written problem file path. Never computes a solution
+    itself.
     """
     try:
         problem = _lp_from_args(title, sense, variables, objective,
                                 constraints, lower_bounds, upper_bounds,
                                 integer_flags)
-        driver = ToraDriver(workdir=_workdir())
+        call_dir = _call_workdir()
+        printer = _call_printer_name()
+        driver = ToraDriver(workdir=call_dir)
         path = driver.write_problem(problem, filename)
         if not is_windows():
             return {"status": "unsupported_platform",
@@ -135,8 +241,8 @@ def solve_linear_programming(title: str, sense: str, variables: list[str],
                              f"{os.name}/{sys.platform}. Problem file written "
                              "and ready for a Windows run.",
                     "problem_file": path}
-        return driver.solve_lp_file(path)
-    except (ToraError, ValueError) as e:
+        return _solve(path, None, "lp", silent=silent, workdir=call_dir, printer_name=printer)
+    except (ToraError, ValueError, RuntimeError) as e:
         return {"status": "error", "error": str(e)}
 
 
@@ -145,7 +251,8 @@ def solve_integer_programming(title: str, sense: str, variables: list[str],
                               objective: list[float], constraints: list[dict],
                               lower_bounds: list[float] | None = None,
                               upper_bounds: list[str] | None = None,
-                              filename: str = "problem-ip.txt") -> dict:
+                              filename: str = "problem-ip.txt",
+                              silent: bool = True) -> dict:
     """Solve an IP with the REAL TORA (Windows GUI driver, B&B).
 
     Same contract as solve_linear_programming, but the file is an IP
@@ -153,7 +260,8 @@ def solve_integer_programming(title: str, sense: str, variables: list[str],
     solve_mode="ip" (no Algebraic submenu; "Automated B&B" output
     option picked before printing). Output: {"status",
     "objective_value", "variables", "raw_text", "problem_file"} from
-    the B&B OPTIMAL SOLUTION block. On non-Windows:
+    the B&B OPTIMAL SOLUTION block. Silent by default; pass
+    silent=false for the visible driver. On non-Windows:
     {"status": "unsupported_platform", ...} + the written file path.
     Never computes a solution itself.
     """
@@ -169,7 +277,9 @@ def solve_integer_programming(title: str, sense: str, variables: list[str],
             lower_bounds=lower_bounds,
             upper_bounds=upper_bounds,
             integer_flags=["y"] * len(variables))
-        driver = ToraDriver(workdir=_workdir())
+        call_dir = _call_workdir()
+        printer = _call_printer_name()
+        driver = ToraDriver(workdir=call_dir)
         path = driver.write_problem(problem, filename)
         if not is_windows():
             return {"status": "unsupported_platform",
@@ -177,9 +287,8 @@ def solve_integer_programming(title: str, sense: str, variables: list[str],
                              f"{os.name}/{sys.platform}. Problem file written "
                              "and ready for a Windows run.",
                     "problem_file": path}
-        return driver.solve_lp_file(path, module="Integer programming",
-                                    solve_mode="ip")
-    except (ToraError, ValueError) as e:
+        return _solve(path, "Integer programming", "ip", silent=silent, workdir=call_dir, printer_name=printer)
+    except (ToraError, ValueError, RuntimeError) as e:
         return {"status": "error", "error": str(e)}
 
 
@@ -188,7 +297,8 @@ def solve_transportation(title: str, sources: list[str],
                          destinations: list[str],
                          costs: list[list[float]], supply: list[float],
                          demand: list[float],
-                         filename: str = "problem-trans.txt") -> dict:
+                         filename: str = "problem-trans.txt",
+                         silent: bool = True) -> dict:
     """Solve a BALANCED Transportation problem with the REAL TORA.
 
     Same contract as solve_linear_programming, but the file is a
@@ -198,7 +308,8 @@ def solve_transportation(title: str, sources: list[str],
     "objective_value", "allocations", "raw_text", "problem_file"}
     from the TRANSPORTATION MODEL OUTPUT SUMMARY. Supply total must
     equal demand total (unbalanced problems are rejected by the
-    writer). On non-Windows: {"status": "unsupported_platform",
+    writer). Silent by default; pass silent=false for the visible
+    driver. On non-Windows: {"status": "unsupported_platform",
     ...} + the written file path. Never computes a solution itself.
     """
     try:
@@ -208,7 +319,9 @@ def solve_transportation(title: str, sources: list[str],
             costs=[[float(x) for x in row] for row in costs],
             supply=[float(x) for x in supply],
             demand=[float(x) for x in demand])
-        driver = ToraDriver(workdir=_workdir())
+        call_dir = _call_workdir()
+        printer = _call_printer_name()
+        driver = ToraDriver(workdir=call_dir)
         path = driver.write_problem(problem, filename)
         if not is_windows():
             return {"status": "unsupported_platform",
@@ -216,15 +329,16 @@ def solve_transportation(title: str, sources: list[str],
                              f"{os.name}/{sys.platform}. Problem file written "
                              "and ready for a Windows run.",
                     "problem_file": path}
-        return driver.solve_lp_file(path, module="Transportation model",
-                                    solve_mode="transport")
-    except (ToraError, ValueError) as e:
+        return _solve(path, "Transportation model", "transport",
+                      silent=silent, workdir=call_dir, printer_name=printer)
+    except (ToraError, ValueError, RuntimeError) as e:
         return {"status": "error", "error": str(e)}
 
 
 @mcp.tool()
 def solve_game(title: str, payoffs: list[list[float]],
-               filename: str = "problem-game.txt") -> dict:
+               filename: str = "problem-game.txt",
+               silent: bool = True) -> dict:
     """Solve a two-person zero-sum game with the REAL TORA.
 
     Same contract as solve_linear_programming, but the file is a
@@ -235,14 +349,17 @@ def solve_game(title: str, payoffs: list[list[float]],
     "payoffs", "raw_text", "problem_file"} from the TWO-PERSON
     ZERO-SUM GAME (LP SOLUTION) summary. The value + mixes are
     validated as a Nash equilibrium (no pure row/column beats the
-    value). On non-Windows: {"status": "unsupported_platform",
+    value). Silent by default; pass silent=false for the visible
+    driver. On non-Windows: {"status": "unsupported_platform",
     ...} + the written file path. Never computes a solution itself.
     """
     try:
         problem = GameProblem(
             title=title,
             payoffs=[[float(x) for x in row] for row in payoffs])
-        driver = ToraDriver(workdir=_workdir())
+        call_dir = _call_workdir()
+        printer = _call_printer_name()
+        driver = ToraDriver(workdir=call_dir)
         path = driver.write_problem(problem, filename)
         if not is_windows():
             return {"status": "unsupported_platform",
@@ -250,9 +367,8 @@ def solve_game(title: str, payoffs: list[list[float]],
                              f"{os.name}/{sys.platform}. Problem file written "
                              "and ready for a Windows run.",
                     "problem_file": path}
-        return driver.solve_lp_file(path, module="Zero-Sum Games",
-                                    solve_mode="game")
-    except (ToraError, ValueError) as e:
+        return _solve(path, "Zero-Sum Games", "game", silent=silent, workdir=call_dir, printer_name=printer)
+    except (ToraError, ValueError, RuntimeError) as e:
         return {"status": "error", "error": str(e)}
 
 
@@ -260,7 +376,8 @@ def solve_game(title: str, payoffs: list[list[float]],
 def solve_network(title: str, weights: list[list[float]],
                   subtype: str = "mst",
                   from_node: int = 1, to_node: int | None = None,
-                  filename: str = "problem-net.txt") -> dict:
+                  filename: str = "problem-net.txt",
+                  silent: bool = True) -> dict:
     """Solve a Network model (MINIMAL SPANNING TREE, SHORTEST
     ROUTE (Floyd), or MAXIMUM FLOW) with the REAL TORA.
 
@@ -268,12 +385,12 @@ def solve_network(title: str, weights: list[list[float]],
     Network file (L1 7001 for MST / 7002 for Shortest / 7004 for
     Max Flow, 6-line header, (n+1)x(n+1) matrix + one extra
     field). MST runs the driver with solve_mode="network" (module
-    "Network models", submodule "Spanning"). Output: {"status",
+    "Network models", submodule "Minimal Spanning Tree"). Output: {"status",
     "length", "edges", "raw_text", "problem_file"} from the
     MINIMAL SPANNING TREE OUTPUT SUMMARY. The length is validated
     against an independent Kruskal recompute. Shortest Route runs
     the driver with solve_mode="shortest" (module "Network
-    models", submodule "Shortest", Solve Problem -> "Shortest
+    models", submodule "Shortest Route", Solve Problem -> "Shortest
     routes" -> format screen -> pick From/To on the output
     screen). Output: {"status", "algorithm", "from_node",
     "to_node", "distance", "route", "raw_text", "problem_file"}
@@ -282,7 +399,7 @@ def solve_network(title: str, weights: list[list[float]],
     Bellman-Ford recompute. from_node defaults to 1, to_node to
     the last node. Max Flow runs the driver with
     solve_mode="flow" (module "Network models", submodule
-    "Flow", Solve Problem -> format screen -> select the
+    "Maximal Flow", Solve Problem -> format screen -> select the
     "Maximum flows" output option). Output: {"status", "value",
     "flows", "raw_text", "problem_file"} from the MAXIMUM FLOW
     -- OUTPUT SUMMARY. The value + flow matrix are validated
@@ -295,7 +412,8 @@ def solve_network(title: str, weights: list[list[float]],
     via 1-2-3-4; and by NETWORK-FLOW-SOLVE4 (run 46783803452):
     Maximum flow in network = 14.00 (flows N1->N2 4, N1->N3 10,
     N2->N4 4, N3->N4 10). The Dijkstra algorithm is NOT proven
-    -- the "Shortest routes" click lands on the Floyd path. On
+    -- the "Shortest routes" click lands on the Floyd path. Silent
+    by default; pass silent=false for the visible driver. On
     non-Windows: {"status": "unsupported_platform", ...} + the
     written file path. Never computes a solution itself.
     """
@@ -318,7 +436,9 @@ def solve_network(title: str, weights: list[list[float]],
             if to_node is not None and not (1 <= int(to_node) <= n):
                 return {"status": "error",
                         "error": f"to_node {to_node} outside 1..{n}"}
-        driver = ToraDriver(workdir=_workdir())
+        call_dir = _call_workdir()
+        printer = _call_printer_name()
+        driver = ToraDriver(workdir=call_dir)
         path = driver.write_problem(problem, filename)
         if not is_windows():
             return {"status": "unsupported_platform",
@@ -327,20 +447,18 @@ def solve_network(title: str, weights: list[list[float]],
                              "and ready for a Windows run.",
                     "problem_file": path}
         if subtype == "shortest":
-            return driver.solve_lp_file(path, module="Network models",
-                                        submodule="Shortest",
-                                        solve_mode="shortest",
-                                        from_node=int(from_node),
-                                        to_node=(None if to_node is None
-                                                 else int(to_node)))
+            return _solve(path, "Network models", "shortest",
+                          submodule="Shortest Route",
+                          from_node=int(from_node),
+                          to_node=(None if to_node is None
+                                   else int(to_node)),
+                          silent=silent, workdir=call_dir, printer_name=printer)
         if subtype == "flow":
-            return driver.solve_lp_file(path, module="Network models",
-                                        submodule="Flow",
-                                        solve_mode="flow")
-        return driver.solve_lp_file(path, module="Network models",
-                                    submodule="Spanning",
-                                    solve_mode="network")
-    except (ToraError, ValueError) as e:
+            return _solve(path, "Network models", "flow",
+                          submodule="Maximal Flow", silent=silent, workdir=call_dir, printer_name=printer)
+        return _solve(path, "Network models", "network",
+                      submodule="Minimal Spanning Tree", silent=silent, workdir=call_dir, printer_name=printer)
+    except (ToraError, ValueError, RuntimeError) as e:
         return {"status": "error", "error": str(e)}
 
 
@@ -349,7 +467,8 @@ def solve_queuing(title: str, lambda_rate: float, mu: float,
                   servers: int = 1,
                   system_limit: float | str | None = None,
                   source_limit: float | str | None = None,
-                  filename: str = "problem-queue.txt") -> dict:
+                  filename: str = "problem-queue.txt",
+                  silent: bool = True) -> dict:
     """Solve a Queuing (M/M/c) model, ONE scenario, with the REAL TORA.
 
     Same contract as solve_linear_programming, but the file is a
@@ -370,7 +489,8 @@ def solve_queuing(title: str, lambda_rate: float, mu: float,
     them as 0 and its solver overflows (rounds 3/5/6). A system
     limit above the source limit, and lambda >= mu*c with both
     limits infinite, are refused up front (TORA's own validator
-    rejects them). On non-Windows: {"status":
+    rejects them). Silent by default; pass silent=false for the
+    visible driver. On non-Windows: {"status":
     "unsupported_platform", ...} + the written file path. Never
     computes a solution itself.
     """
@@ -382,7 +502,13 @@ def solve_queuing(title: str, lambda_rate: float, mu: float,
                         else system_limit,
                         "infinity" if source_limit is None
                         else source_limit]])
-        driver = ToraDriver(workdir=_workdir())
+        # Case 17 v4: per-call workdir + printer (fix-round-4
+        # regression — the other five tools assign both, this one
+        # referenced call_dir/printer in _solve() without ever
+        # assigning them, so every call raised NameError).
+        call_dir = _call_workdir()
+        printer = _call_printer_name()
+        driver = ToraDriver(workdir=call_dir)
         path = driver.write_problem(problem, filename)
         if not is_windows():
             return {"status": "unsupported_platform",
@@ -390,9 +516,9 @@ def solve_queuing(title: str, lambda_rate: float, mu: float,
                              f"{os.name}/{sys.platform}. Problem file written "
                              "and ready for a Windows run.",
                     "problem_file": path}
-        return driver.solve_lp_file(path, module="Queuing analysis",
-                                    solve_mode="queuing")
-    except (ToraError, ValueError) as e:
+        return _solve(path, "Queuing analysis", "queuing",
+                      silent=silent, workdir=call_dir, printer_name=printer)
+    except (ToraError, ValueError, RuntimeError) as e:
         return {"status": "error", "error": str(e)}
 
 
@@ -445,8 +571,13 @@ def tora_status() -> dict:
             "workdir": _workdir(),
             "driver": "ready" if (is_windows() and tora and pywinauto_ok)
                       else "unavailable_here",
+            "default_solve": "silent",
+            "silent_strategy": SILENT_STRATEGY,
+            "silent_menu_mech": SILENT_MENU_MECH,
             "notes": "GUI driving needs Windows + installed TORA + pywinauto. "
-                     "File writing works on any platform."}
+                     "File writing works on any platform. Solves run silent "
+                     "by default (hidden desktop, 0 focus steals); pass "
+                     "silent=false for the visible driver."}
 
 
 if __name__ == "__main__":
