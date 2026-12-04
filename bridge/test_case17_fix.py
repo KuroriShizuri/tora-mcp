@@ -100,10 +100,21 @@ class TestWarmupThread(unittest.TestCase):
         self.assertIs(flight["ok"], False, "Linux setup must fail")
         return drv
 
+    # Both warmup tests assert that the printer setup FAILS ("Linux
+    # setup must fail": PowerShell does not exist there). On Windows
+    # the setup succeeds, and it creates a real printer and changes
+    # the default printer, so they only make sense on Linux.
+    _LINUX_ONLY = unittest.skipUnless(
+        sys.platform.startswith("linux"),
+        "asserts a failing printer setup (Linux); on Windows the "
+        "setup succeeds and touches the real printers")
+
+    @_LINUX_ONLY
     def test_warmup_skip_sets_event(self):
         # e3 launcher path: warm_ui_automation=False.
         self._run_warmup(False)
 
+    @_LINUX_ONLY
     def test_warmup_warm_sets_event(self):
         # e3-worker path: warm_ui_automation=True (pywinauto is not
         # installed here; the import failure is caught).
