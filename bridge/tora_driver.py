@@ -48,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2209,7 +2210,8 @@ class ToraDriver:
 
     def __init__(self, tora_path: str | None = None, workdir: str | None = None,
                  log=_default_log, printer_name: str | None = None,
-                 warm_ui_automation: bool = True):
+                 warm_ui_automation: bool = True,
+                 warm_printer: bool = True):
         self.tora_path = tora_path or find_tora()
         self.workdir = workdir or os.getcwd()
         self.log = log
@@ -2234,6 +2236,18 @@ class ToraDriver:
         # _setup_file_printer() waited out the full 120 s flight
         # timeout — ~122 s print steps on EVERY solve).
         self.warm_ui_automation = warm_ui_automation
+        # E3 launcher race (Opus B): the E3 launcher never prints (its
+        # worker does, and the visible fallback uses its own workdir),
+        # so its driver is built with warm_printer=False. Otherwise the
+        # launcher and the worker ran the same PowerShell setup for the
+        # same (printer, txt path) at the same time.
+        self.warm_printer = warm_printer
+        # B2: the setup PowerShell this driver is running (if any), so
+        # restore_default_printer() can stop it instead of leaving it
+        # orphaned when the process exits. In-process lock only.
+        self._setup_proc = None
+        self._setup_cancelled = False
+        self._setup_guard = threading.Lock()
         # Speed round 7: background warm-up. The printer setup costs
         # ~6.8 s on the cold first solve (trace run 46803737435) --
         # starting it here lets it overlap the ~10 s of GUI work
@@ -2244,7 +2258,7 @@ class ToraDriver:
         # same flight event in _setup_file_printer(). Windows only;
         # on Linux no thread is started and the sync path is
         # unchanged. Daemon thread -- it never blocks process exit.
-        if is_windows():
+        if is_windows() and self.warm_printer:
             txt_path = os.path.join(self.workdir, "tora-out.txt")
             # Keyed by (printer, txt path): per-call printers must
             # never share a flight with the default printer.
@@ -3966,6 +3980,29 @@ class ToraDriver:
             self.log(f"remove_file_printer {self.printer_name!r} "
                      f"failed (ignored): {e!r}")
 
+    def cancel_printer_setup(self) -> None:
+        """Stop this driver's printer setup if it is still running (B2).
+
+        A solve that ends while the background warm-up's PowerShell is
+        still talking to the spooler (a fast failure, or a slow
+        spooler) used to leave that PowerShell orphaned: it outlives
+        the process, so subprocess's 60 s timeout no longer applies,
+        and it races the next solve's setup for the same printer.
+        Kills the in-flight setup and blocks a warm-up that has not
+        started PowerShell yet. A foreground setup (e.g. the visible
+        fallback) is never blocked. Never raises.
+        """
+        try:
+            with self._setup_guard:
+                self._setup_cancelled = True
+                proc = self._setup_proc
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    self.log("cancelled in-flight printer setup "
+                             f"(pid {proc.pid})")
+        except Exception as e:
+            self.log(f"cancel_printer_setup failed (ignored): {e!r}")
+
     def _background_warmup(self) -> None:
         """Background warm-up thread (SPEED round 7, Windows only).
 
@@ -4000,7 +4037,7 @@ class ToraDriver:
             except Exception as e:
                 self.log(f"background UIA warm-up failed: {e!r}")
         try:
-            self._setup_file_printer_sync()
+            self._setup_file_printer_sync(from_warmup=True)
             ok, detail = True, ""
         except Exception as e:
             ok, detail = False, repr(e)
@@ -4042,10 +4079,13 @@ class ToraDriver:
             return txt_path
         with _PRINTER_SETUP_LOCK:
             flight = _PRINTER_SETUP_FLIGHTS.get(cache_key)
-            if flight is None:
-                flight = {"event": threading.Event(),
-                          "ok": None, "detail": ""}
-                _registry_put(_PRINTER_SETUP_FLIGHTS, cache_key, flight)
+        if flight is None:
+            # B1: no warm-up was started for this key (E3 launcher,
+            # a visible fallback in its own workdir, or an evicted
+            # registry entry). Nobody would ever set an event created
+            # here, so waiting on one only burned 60 s.
+            self.log("no warm-up flight; running setup now")
+            return self._setup_file_printer_sync()
         done = flight["event"].wait(timeout=60)
         if done and flight["ok"]:
             if self._printer_ready_fast(txt_path):
@@ -4063,7 +4103,7 @@ class ToraDriver:
                      "60 s; retrying sync")
         return self._setup_file_printer_sync()
 
-    def _setup_file_printer_sync(self) -> str:
+    def _setup_file_printer_sync(self, from_warmup: bool = False) -> str:
         """Install a Generic / Text Only printer to a file port and
         make it the default, so TORA's "Write to Printer" writes the
         OUTPUT SUMMARY to a text file instead of erroring (probe 1:
@@ -4106,11 +4146,33 @@ class ToraDriver:
         # Case 17 v4: 60 s, down from 120 s — the setup normally
         # takes ~9 s; a hung spooler must not eat the whole
         # per-solve budget (the launcher kills the worker at 90 s).
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True, text=True, timeout=60)
+        # B2: Popen instead of subprocess.run so cancel_printer_setup()
+        # can kill a setup still running when the solve ends; a
+        # warm-up that starts after a cancel never spawns PowerShell.
+        with self._setup_guard:
+            if from_warmup and self._setup_cancelled:
+                raise ToraGuiStepError("solve/setup-file-printer",
+                                       "cancelled")
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", script],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            self._setup_proc = proc
+        t_setup = time.monotonic()
+        try:
+            try:
+                stdout, stderr = proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+        finally:
+            self._setup_proc = None
+        r = types.SimpleNamespace(returncode=proc.returncode,
+                                  stdout=stdout or "", stderr=stderr or "")
         out = (r.stdout + r.stderr)[:500]
-        self.log(f"printer setup rc={r.returncode}: {out!r}")
+        self.log(f"printer setup rc={r.returncode} "
+                 f"({time.monotonic() - t_setup:.1f} s): {out!r}")
         if r.returncode != 0 or "SETUP OK" not in r.stdout:
             failed = [ln for ln in r.stdout.splitlines()
                       if ln.startswith("STEP ") and " FAIL: " in ln]
@@ -4660,6 +4722,9 @@ class ToraDriver:
         variable TORA_RESTORE_DEFAULT_PRINTER=0 to skip it (the
         file printer then stays the default, as in older versions).
         """
+        # B2: stop a setup that is still running first, so it cannot
+        # set ToraTextOut as the default again after this restore.
+        self.cancel_printer_setup()
         if not is_windows():
             return
         if os.environ.get("TORA_RESTORE_DEFAULT_PRINTER", "1") == "0":
