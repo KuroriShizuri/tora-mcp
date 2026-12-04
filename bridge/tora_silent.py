@@ -3901,7 +3901,8 @@ class SilentToraDriver:
         self.driver = ToraDriver(
             tora_path=tora_path, workdir=self.workdir, log=self.log,
             printer_name=self.printer_name,
-            warm_ui_automation=(strategy in ("e2", "e3-worker")))
+            warm_ui_automation=(strategy in ("e2", "e3-worker")),
+            warm_printer=(strategy != "e3"))
         # Resolve the path the same way ToraDriver does: the E3
         # launcher passes self.tora_path to the worker as a
         # command-line arg (list2cmdline raises TypeError on None)
