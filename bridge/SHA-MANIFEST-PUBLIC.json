@@ -2,7 +2,7 @@
   "files": {
     "bridge/SHA-MANIFEST.json": "a1bb662c6f92841eb044558793d671b2585fb150",
     "bridge/gen_sha_manifest.py": "9c087a5170908c3de3ba13b83ed7a391b559ff06",
-    "bridge/kit-MANIFEST.md": "2c47a156366e2a01ed419aa1b88cd315e5eb1915",
+    "bridge/kit-MANIFEST.md": "3d989e03e77a3d86c20f7c86cfe4d1543fe86a35",
     "bridge/probe_ip_solve.py": "0378786592c900cf9f4501fea131cd927e3371a1",
     "bridge/probe_lp_general.py": "3bc80aad9fd16b5851f0acd6aef6436fb354af51",
     "bridge/probe_mcp_e2e9.py": "288dea9881297eceb42b98e5fbd56ab361ade716",
@@ -48,6 +48,6 @@
     "bridge/tora_silent.py": "850176a586d088a7eebe8cc944deee3bcc56be28",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T01:18:20Z",
+  "generated": "2026-12-04T03:04:33Z",
   "note": "Public manifest (Opus #12 \u00a74): pins exactly the 45 bridge files pushed to the public repo (OPUS-PAKET-12.md \u00a76). Verify in the public repo with: python bridge/verify_code_sha.py --manifest bridge/SHA-MANIFEST-PUBLIC.json --allow-extra. Regenerate AFTER bridge/SHA-MANIFEST.json -- this manifest pins its blob. Never hand-edit."
 }
