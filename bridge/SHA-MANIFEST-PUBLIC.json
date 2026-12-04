@@ -1,8 +1,8 @@
 {
   "files": {
-    "bridge/SHA-MANIFEST.json": "536af869729a605cff96d79e8a0d528aae85926f",
+    "bridge/SHA-MANIFEST.json": "a1bb662c6f92841eb044558793d671b2585fb150",
     "bridge/gen_sha_manifest.py": "9c087a5170908c3de3ba13b83ed7a391b559ff06",
-    "bridge/kit-MANIFEST.md": "145bc61735066a0536ddfa1f05faba445e317fa3",
+    "bridge/kit-MANIFEST.md": "2c47a156366e2a01ed419aa1b88cd315e5eb1915",
     "bridge/probe_ip_solve.py": "0378786592c900cf9f4501fea131cd927e3371a1",
     "bridge/probe_lp_general.py": "3bc80aad9fd16b5851f0acd6aef6436fb354af51",
     "bridge/probe_mcp_e2e9.py": "288dea9881297eceb42b98e5fbd56ab361ade716",
@@ -31,7 +31,7 @@
     "bridge/probe_speed_trace.py": "f1c9372b357529530c828cde1aa81f171243db1e",
     "bridge/probe_steal_positive_control.py": "da6dc6e8060cddc5f536b8d2809b216094fa5410",
     "bridge/test_bridge.py": "e97d656fc118c38b980887b7c591c2657830ef13",
-    "bridge/test_case17_fix.py": "2f046ecc3418ab087e144a6761008b423485aa69",
+    "bridge/test_case17_fix.py": "f6644d75e0c3fbb5a38e3fd908673dbd5df78569",
     "bridge/test_case17_fix2.py": "5c4499860c59360dd35a25f4723e2f13fb65aad0",
     "bridge/test_fix2.py": "4b8d65c7437ba087087a15890742896dec8f6050",
     "bridge/test_guided_limits.py": "6017cfd169631d052dee28000b9bec04f68e6f68",
@@ -41,13 +41,13 @@
     "bridge/test_silent.py": "3cbcca8d1fe313d47d73d18b59483ca401212c4b",
     "bridge/test_silent_holes.py": "44ac224a772b2d753c6811796df54f34e962c04d",
     "bridge/test_smoke_fix.py": "877dbb2f93db6e3fe8f1bec12a17dceac5395d27",
-    "bridge/test_win32_attribution.py": "71360f2cf356e9d277205cd16a0e9f8d4365e753",
-    "bridge/tora_cli.py": "a05241df81b2fb087e79792202db603700328f9f",
-    "bridge/tora_driver.py": "a85e378662a9dcb25fa957d9222e7e8b92680907",
-    "bridge/tora_mcp_server.py": "ef4c8998280ef0ed59569bc1da8430eb0740481b",
-    "bridge/tora_silent.py": "96179fba54b3d33627bf273fb0d55ecebc6fbade",
+    "bridge/test_win32_attribution.py": "3b5854c5c91f0b206b3619b34b5aead70312aca3",
+    "bridge/tora_cli.py": "7852b402c7219b6c92cd61e935c595c064a34cc0",
+    "bridge/tora_driver.py": "3472926bc8666401e21f505527f63624f53557f8",
+    "bridge/tora_mcp_server.py": "caaa2bb88557b53f6d3ec458bf6e3d4dfa4c5228",
+    "bridge/tora_silent.py": "850176a586d088a7eebe8cc944deee3bcc56be28",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-03T15:21:58Z",
+  "generated": "2026-12-04T01:18:20Z",
   "note": "Public manifest (Opus #12 \u00a74): pins exactly the 45 bridge files pushed to the public repo (OPUS-PAKET-12.md \u00a76). Verify in the public repo with: python bridge/verify_code_sha.py --manifest bridge/SHA-MANIFEST-PUBLIC.json --allow-extra. Regenerate AFTER bridge/SHA-MANIFEST.json -- this manifest pins its blob. Never hand-edit."
 }
