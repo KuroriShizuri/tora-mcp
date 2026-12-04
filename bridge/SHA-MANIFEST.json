@@ -135,9 +135,9 @@
     "bridge/tora_driver.py": "3472926bc8666401e21f505527f63624f53557f8",
     "bridge/tora_mcp_server.py": "1e657e9d4c2880e01dc3882678007891ee42fd65",
     "bridge/tora_problem.py": "238e0314651680cf85df0688970cfaa6964344d2",
-    "bridge/tora_silent.py": "4bb50cb88e18ece9971e6f55ae7043e72c6edf1f",
+    "bridge/tora_silent.py": "f5b2d475fb116d04d75d1cb541948873d2f34a83",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T05:42:51Z",
+  "generated": "2026-12-04T07:25:51Z",
   "note": "Pinned bridge blobs for the Opus #11 \u00a7B-1 per-run SHA evidence. Regenerate with gen_sha_manifest.py after any bridge edit; never hand-edit."
 }
