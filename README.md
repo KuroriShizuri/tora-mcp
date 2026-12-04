@@ -120,6 +120,39 @@ python bridge\tora_mcp_server.py          # MCP server (stdio)
 python bridge\tora_cli.py status          # check driver availability
 ```
 
+## Administrator rights, display scaling and diagnostics
+
+- **Admin is needed once**, only to register the three VB6 controls
+  (`COMDLG32.OCX`, `DBGRID32.OCX`, `MSFLXGRD.OCX`) with the 32-bit
+  `regsvr32` from an elevated PowerShell. Solving, the file printer
+  and the MCP server run as a normal user. Without the controls TORA
+  fails with `Run-time error '339'`; `tora_cli.py status` now reports
+  `driver: needs_setup` and lists the missing controls instead of
+  `ready`.
+- **Display scaling.** The silent driver finds the "Select Existing
+  File" radio by its VB6 caption (`Option2`), with the old 100%-scale
+  pixel position as a fallback, so it does not depend on the display
+  scale. The visible driver's menu clicks read item rectangles from
+  the open popup menu (Solve Problem, Algebraic, Final solution), so
+  they follow the real screen position at any scale. Verified on
+  Windows 11, dark theme, 125% scaling (1920x1080). Other scales,
+  resolutions and multi-monitor layouts are not verified.
+- **Default printer.** The driver prints through a virtual
+  `ToraTextOut` printer that must be the default while TORA prints.
+  The setup remembers your previous default printer
+  (`%LOCALAPPDATA%\tora-mcp\prev-default-printer.txt`) and restores it
+  after each solve. Set `TORA_RESTORE_DEFAULT_PRINTER=0` to leave the
+  file printer as the default (older behaviour). Creating the printer
+  is idempotent: an existing `ToraTextOut` with the right port is
+  reused.
+- **Diagnostics.** Screenshots and UIA dumps are written to a
+  `diagnostics/` folder next to the working directory (git-ignored).
+- **`tora_cli.py diagnose [--file problem.txt]`** runs each check on
+  its own and prints PASS/FAIL per step: Windows, `tora.exe` and its
+  SHA-256, registered controls, Python modules, display scale, printer
+  driver, current default printer and, with `--file`, one real solve.
+  Attach its output when reporting a problem.
+
 ## Use with an MCP client
 
 Point your client at the server with `TORA_EXE` set to your TORA
