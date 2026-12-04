@@ -3871,7 +3871,7 @@ class SilentToraDriver:
 
     def __init__(self, tora_path=None, workdir=None, log=None,
                  strategy="e2", user_hwnd=None, debug_shots=False,
-                 menu_mech=None, printer_name=None):
+                 menu_mech=None, printer_name=None, output_shot=False):
         self.tora_path = tora_path
         self.workdir = workdir or os.getcwd()
         self.log = log or (lambda *a: None)
@@ -3879,6 +3879,9 @@ class SilentToraDriver:
         self.menu_mech = menu_mech
         self.user_hwnd = user_hwnd
         self.debug_shots = debug_shots
+        # Opt-in: silent shot of the LP/IP output screen (see the
+        # "output-shot" hook in _blind_flow). Evidence only.
+        self.output_shot = output_shot
         # Opus #11 Q4(c): every dialog the generic dismisser
         # OK-dismisses is recorded here and attached to the silent
         # evidence as "dialogs_dismissed" (reset per solve in
@@ -5259,8 +5262,9 @@ class SilentToraDriver:
     def _silent_shot(self, tag):
         """Capture the current TORA form silently (evidence only).
 
-        Tries printwindow, then wm_print, then bitblt; records the
-        method + blank score. A method returning blank on a hidden
+        Tries printwindow, then wm_print (never bitblt: it reads the
+        screen and leaks the user's desktop); records the method +
+        blank score. A method returning blank on a hidden
         window is recorded, not used. Never raises, never activates.
         """
         if self.proc is None:
@@ -5270,7 +5274,9 @@ class SilentToraDriver:
                                   class_name="ThunderRT6FormDC")
         if not form_hwnd:
             return None
-        for method in ("printwindow", "wm_print", "bitblt"):
+        # bitblt is deliberately absent: it reads the screen DC and
+        # captures the user's real desktop around the TORA form.
+        for method in ("printwindow", "wm_print"):
             path = os.path.join(self.workdir,
                                 f"silent-shot-{tag}-{method}.png")
             ok, blank = capture_window(w32, form_hwnd, method, path)
@@ -6598,6 +6604,14 @@ class SilentToraDriver:
                 self._end_step("bm-click", "")
             else:
                 self._end_step("not-found", "non-fatal; print continues")
+        # (11b) Opt-in output-screen shot. The solve is finished and
+        # All Iterations has been clicked, so no modal menu loop is
+        # running; PrintWindow/WM_PRINT never activate the
+        # window. Evidence only: _silent_shot never raises and the
+        # result is not read by the parse below.
+        if self.output_shot:
+            time.sleep(0.5)
+            self._silent_shot("output")
         # (12) H10: NO screenshot here. Screenshots are captured
         # only on failure, after the step completes (see
         # _capture_failure_shot, called from solve() on blind
@@ -7014,6 +7028,8 @@ class SilentToraDriver:
                 cmd += ["--branch-order",
                         ",".join(self._ip_branch_order)]
             cmd += ["--printer-name", self.printer_name]
+            if self.output_shot:
+                cmd += ["--output-shot"]
             # Fix 12: real CreateProcessW with lpDesktop -- Popen
             # silently ignores si.lpDesktop (run 46898068895).
             _t_spawn = time.monotonic()
@@ -7268,14 +7284,16 @@ def solve_silent(problem_path, module, solve_mode, submodule=None,
                  workdir=None, strategy="e2", user_hwnd=None,
                  log=None, debug_shots=False, fallback_visible=True,
                  menu_mech=None, printer_name=None,
-                 ip_output_option=None, ip_branch_order=None):
+                 ip_output_option=None, ip_branch_order=None,
+                 output_shot=False):
     """One-shot silent solve. See SilentToraDriver.solve."""
     driver = SilentToraDriver(tora_path=tora_path, workdir=workdir,
                               log=log, strategy=strategy,
                               user_hwnd=user_hwnd,
                               debug_shots=debug_shots,
                               menu_mech=menu_mech,
-                              printer_name=printer_name)
+                              printer_name=printer_name,
+                              output_shot=output_shot)
     return driver.solve(problem_path, module=module,
                         solve_mode=solve_mode, submodule=submodule,
                         from_node=from_node, to_node=to_node,
@@ -7301,6 +7319,7 @@ def _worker_main(args):
     p.add_argument("--printer-name", default=None)
     p.add_argument("--ip-output-option", default=None)
     p.add_argument("--branch-order", default=None)
+    p.add_argument("--output-shot", action="store_true")
     try:
         ns = p.parse_args(args)
     except SystemExit as e:
@@ -7337,7 +7356,8 @@ def _worker_main(args):
                                   workdir=ns.workdir, log=log,
                                   strategy="e3-worker",
                                   menu_mech=ns.menu_mech,
-                                  printer_name=ns.printer_name)
+                                  printer_name=ns.printer_name,
+                                  output_shot=ns.output_shot)
         parsed = driver.solve(ns.problem, module=ns.module,
                               solve_mode=ns.solve_mode,
                               submodule=ns.submodule,
@@ -7399,6 +7419,9 @@ def _cli_main(argv=None):
     s.add_argument("--no-fallback", action="store_true",
                    help="do not fall back to the visible driver")
     s.add_argument("--debug-shots", action="store_true")
+    s.add_argument("--output-shot", action="store_true",
+                   help="silent shot of the output screen to "
+                        "<workdir>/silent-shot-output-*.png")
     c = sub.add_parser("capture-test",
                        help="test silent capture methods on a hidden "
                             "TORA window (no solve)")
@@ -7425,6 +7448,7 @@ def _cli_main(argv=None):
     w.add_argument("--printer-name", default=None)
     w.add_argument("--ip-output-option", default=None)
     w.add_argument("--branch-order", default=None)
+    w.add_argument("--output-shot", action="store_true")
     pc = sub.add_parser(
         "positive-control",
         help="H1: flash this process's own GUI window to the "
@@ -7494,7 +7518,8 @@ def _cli_main(argv=None):
                               strategy=ns.strategy, log=log,
                               debug_shots=ns.debug_shots,
                               menu_mech=ns.menu_mech,
-                              fallback_visible=not ns.no_fallback)
+                              fallback_visible=not ns.no_fallback,
+                              output_shot=ns.output_shot)
     except Exception as e:
         print(f"FAILED: {e!r}", flush=True)
         return 1
