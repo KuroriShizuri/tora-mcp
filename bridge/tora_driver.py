@@ -219,6 +219,27 @@ _TORA_DEBUG_DUMPS = os.environ.get("TORA_DEBUG_DUMPS", "").lower() in (
 # PowerShell setup calls on EVERY solve. Module-level, keyed by
 # the txt path; every reuse re-verifies via win32print that
 # ToraTextOut exists, is the default, and points at the same port.
+def _dpi_scale_factor() -> float:
+    """Display scale as THIS process sees it (1.0 at 96 DPI).
+
+    GetDpiForSystem reports 96 for a DPI-unaware process (whose
+    coordinates Windows virtualizes) and the real DPI for a
+    DPI-aware one (physical pixels), so scaling pixel offsets by
+    this value stays consistent with whatever coordinate space
+    GetWindowRect returns here. Never raises; 1.0 on failure.
+    """
+    try:
+        import ctypes
+        fn = getattr(ctypes.windll.user32, "GetDpiForSystem", None)
+        if fn is not None:
+            dpi = int(fn())
+            if dpi >= 48:
+                return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
 def _norm_win32_title(text: str) -> str:
     """Normalize a win32 window text for matching.
 
@@ -355,6 +376,69 @@ def _ctypes_menu_command_id(main_hwnd, path):
     return None, "no-command-id", len(path) - 1, []
 
 
+def _ctypes_popup_menu_items(popup_hwnd):
+    """Read the items of an open Win32 popup menu (class '#32768').
+
+    Asks the popup window for its HMENU (MN_GETHMENU) and reads
+    each item's caption, command id, submenu flag and screen rect
+    through ctypes user32. These are the same read-only queries any
+    accessibility tool makes; nothing is injected into TORA.
+
+    Returns a list of dicts: {"index", "caption", "id", "submenu",
+    "rect": (l, t, r, b) | None}. Never raises: any failure gives [].
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+            wintypes.LPARAM]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.GetMenuItemCount.argtypes = [wintypes.HMENU]
+        user32.GetMenuItemCount.restype = ctypes.c_int
+        user32.GetMenuStringW.argtypes = [
+            wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR,
+            ctypes.c_int, wintypes.UINT]
+        user32.GetMenuStringW.restype = ctypes.c_int
+        user32.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
+        user32.GetSubMenu.restype = wintypes.HMENU
+        user32.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
+        user32.GetMenuItemID.restype = ctypes.c_uint
+        user32.GetMenuItemRect.argtypes = [
+            wintypes.HWND, wintypes.HMENU, wintypes.UINT,
+            ctypes.POINTER(wintypes.RECT)]
+        user32.GetMenuItemRect.restype = wintypes.BOOL
+        hmenu = user32.SendMessageW(popup_hwnd, 0x01E1, 0, 0)  # MN_GETHMENU
+        if not hmenu:
+            return []
+        hmenu = wintypes.HMENU(hmenu)
+        count = user32.GetMenuItemCount(hmenu)
+        if not count or count < 0:
+            return []
+        items = []
+        for i in range(count):
+            buf = ctypes.create_unicode_buffer(512)
+            n = user32.GetMenuStringW(hmenu, i, buf, 512, 0x400)
+            caption = buf.value if n and n > 0 else ""
+            sub = user32.GetSubMenu(hmenu, i)
+            cmd_id = user32.GetMenuItemID(hmenu, i)
+            rect = wintypes.RECT()
+            ok = user32.GetMenuItemRect(popup_hwnd, hmenu, i,
+                                        ctypes.byref(rect))
+            items.append({
+                "index": i,
+                "caption": caption,
+                "id": None if cmd_id == 0xFFFFFFFF else int(cmd_id),
+                "submenu": bool(sub),
+                "rect": ((rect.left, rect.top, rect.right, rect.bottom)
+                         if ok else None),
+            })
+        return items
+    except Exception:
+        return []
+
+
 _PRINTER_READY_CACHE: dict[tuple[str, str], bool] = {}
 
 # Speed round 7: single-flight registry for the background printer
@@ -407,9 +491,28 @@ function Step-Fail($step, $msg) {
   exit 1
 }
 if (-not $txtPath) { Step-Fail 'Setup-Args' 'txt path argument missing' }
-# 1. Remove leftovers from a previous run (ignore errors).
-Remove-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
-Remove-PrinterPort -Name $txtPath -ErrorAction SilentlyContinue
+# 0. Remember the user's current default printer (unless it is already
+#    ours) so the driver can put it back after the solve.
+try {
+  $cur = (Get-CimInstance Win32_Printer -Filter "Default=TRUE" -ErrorAction Stop | Select-Object -First 1).Name
+  if ($cur -and $cur -ne '__PRINTER__' -and $cur -notlike 'ToraTextOut*') {
+    $prevDir = Join-Path $env:LOCALAPPDATA 'tora-mcp'
+    New-Item -ItemType Directory -Force -Path $prevDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $prevDir 'prev-default-printer.txt') -Value $cur -Encoding UTF8
+    Write-Output "STEP Save-Default OK ($cur)"
+  }
+} catch {
+  Write-Output 'STEP Save-Default SKIPPED'
+}
+# 1. Reuse the printer when it already exists with the right driver
+#    and port (idempotent); otherwise remove leftovers (ignore errors).
+$existing = Get-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
+$reuse = $false
+if ($existing -and $existing.PortName -eq $txtPath -and $existing.DriverName -eq 'Generic / Text Only') { $reuse = $true }
+if (-not $reuse) {
+  Remove-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
+  Remove-PrinterPort -Name $txtPath -ErrorAction SilentlyContinue
+}
 # 2. Printer driver. Tolerate already-installed (the old code logged
 #    the return code and continued); fail only when the driver is
 #    genuinely missing afterwards.
@@ -434,12 +537,23 @@ try {
     Step-Fail 'Add-PrinterPort' $_.Exception.Message
   }
 }
-# 4. Printer (hard fail, as before).
-try {
-  Add-Printer -Name '__PRINTER__' -DriverName 'Generic / Text Only' -PortName $txtPath -ErrorAction Stop
-  Write-Output 'STEP Add-Printer OK'
-} catch {
-  Step-Fail 'Add-Printer' $_.Exception.Message
+# 4. Printer. Skip when reused; otherwise add, and treat an
+#    "already exists" error as success when the existing printer
+#    has the right port (a concurrent setup may have created it).
+if ($reuse) {
+  Write-Output 'STEP Add-Printer OK (reused existing)'
+} else {
+  try {
+    Add-Printer -Name '__PRINTER__' -DriverName 'Generic / Text Only' -PortName $txtPath -ErrorAction Stop
+    Write-Output 'STEP Add-Printer OK'
+  } catch {
+    $again = Get-Printer -Name '__PRINTER__' -ErrorAction SilentlyContinue
+    if ($again -and $again.PortName -eq $txtPath) {
+      Write-Output 'STEP Add-Printer OK (already exists, right port)'
+    } else {
+      Step-Fail 'Add-Printer' $_.Exception.Message
+    }
+  }
 }
 # 5. Set default — UI-LESS (Win32_Printer.SetDefaultPrinter).
 #    The old step ran `rundll32 printui.dll,PrintUIEntry /y`:
@@ -2626,6 +2740,96 @@ class ToraDriver:
             self.log(f"WM_COMMAND attempt failed: {e!r}")
             return False
 
+    def _diag_file(self, name: str) -> str:
+        """Path for a diagnostic artefact (screenshot / UIA dump).
+
+        Everything lands in <workdir parent>/diagnostics/ instead of
+        the repository root, so a run leaves one folder to attach to
+        a bug report (and one folder to git-ignore).
+        """
+        d = os.path.join(os.path.dirname(self.workdir), "diagnostics")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            d = os.path.dirname(self.workdir)
+        return os.path.join(d, name)
+
+    def _dump_popup_menus(self, tag: str) -> list:
+        """Log every open popup menu (class '#32768') of the TORA process.
+
+        One line per item: caption, command id, submenu flag, screen
+        rect. Lets a failed menu step be diagnosed from the log alone.
+        Returns [(popup_hwnd, items)]. Never raises.
+        """
+        found = []
+        try:
+            for hwnd, _title, cls in self._win32_top_windows():
+                if cls != "#32768":
+                    continue
+                items = _ctypes_popup_menu_items(hwnd)
+                found.append((hwnd, items))
+                self.log(f"popup-menu {tag}: hwnd={hwnd:#x} "
+                         f"{len(items)} item(s)")
+                for it in items:
+                    self.log(f"  [{it['index']}] {it['caption']!r} "
+                             f"id={it['id']} submenu={it['submenu']} "
+                             f"rect={it['rect']}")
+            if not found:
+                self.log(f"popup-menu {tag}: no open popup menu")
+        except Exception as e:
+            self.log(f"popup-menu {tag} dump failed: {e!r}")
+        return found
+
+    def _popup_menu_pick(self, label: str, timeout: float = 4.0) -> bool:
+        """Click the item whose caption contains `label` in an open popup.
+
+        VB6 popup items are not children of the form, so the form-
+        scoped UIA search misses them. This reads the popup's HMENU
+        for the item rect and does a real left click at its centre,
+        which is what a user's mouse does. If the click cannot be
+        placed, falls back to arrow keys + Enter by item index.
+        Returns True once an action was sent; False when no popup
+        with that item shows up within `timeout`. Never raises.
+        """
+        want = _norm_win32_title(label).strip().lower()
+        deadline = time.monotonic() + timeout
+        target = None
+        while time.monotonic() < deadline and target is None:
+            for hwnd, _title, cls in self._win32_top_windows():
+                if cls != "#32768":
+                    continue
+                for it in _ctypes_popup_menu_items(hwnd):
+                    cap = _norm_win32_title(it["caption"]).strip().lower()
+                    if cap and want in cap:
+                        target = (hwnd, it)
+                        break
+                if target:
+                    break
+            if target is None:
+                time.sleep(0.1)
+        if target is None:
+            self._dump_popup_menus(f"pick-{label!r}-not-found")
+            return False
+        hwnd, it = target
+        self.log(f"popup-menu: picking {it['caption']!r} "
+                 f"(index {it['index']}, id {it['id']})")
+        try:
+            rect = it["rect"]
+            if rect and rect[2] > rect[0] and rect[3] > rect[1]:
+                from pywinauto import mouse
+                cx = (rect[0] + rect[2]) // 2
+                cy = (rect[1] + rect[3]) // 2
+                mouse.click(button="left", coords=(cx, cy))
+                self.log(f"popup-menu: clicked ({cx}, {cy})")
+                return True
+            from pywinauto.keyboard import send_keys
+            send_keys("{DOWN}" * (it["index"] + 1) + "{ENTER}")
+            self.log("popup-menu: sent arrow keys + Enter (no item rect)")
+            return True
+        except Exception as e:
+            self.log(f"popup-menu pick failed: {e!r}")
+            return False
+
     def _dump_identifiers(self, win, tag: str) -> None:
         """Write a window's control identifiers to a file + log the head.
 
@@ -2649,8 +2853,7 @@ class ToraDriver:
         if not _TORA_DEBUG_DUMPS:
             return
         try:
-            path = os.path.join(os.path.dirname(self.workdir),
-                                f"dump-{tag}.txt")
+            path = self._diag_file(f"dump-{tag}.txt")
             win.print_control_identifiers(filename=path)
             try:
                 with open(path, encoding="utf-8", errors="replace") as f:
@@ -2674,17 +2877,27 @@ class ToraDriver:
         # submenu item TWICE (once flat under the form, once nested
         # under the 'Solve Problem' dialog node — same rect), so
         # disambiguate with found_index=0 (run 23).
-        try:
-            grid.child_window(title="Algebraic",
-                              control_type="MenuItem",
-                              found_index=0).click_input()
-            self.log("clicked Algebraic")
-        except Exception as e_alg:
-            self.log(f"Algebraic click failed: {e_alg!r}")
+        # Win32 popup first: the items live in a '#32768' popup that
+        # the form-scoped UIA search cannot see on this Windows 11
+        # setup (dark theme, display scaling). UIA stays as fallback.
+        self._dump_popup_menus("after-solve-problem")
+        popup_alg = self._popup_menu_pick("Algebraic")
+        if popup_alg:
+            self.log("clicked Algebraic (win32 popup)")
+        else:
+            try:
+                grid.child_window(title="Algebraic",
+                                  control_type="MenuItem",
+                                  found_index=0).click_input()
+                self.log("clicked Algebraic")
+            except Exception as e_alg:
+                self.log(f"Algebraic click failed: {e_alg!r}")
         self._wait_form_idle(grid)
-        self._poll_uia_exists(grid, "Final solution", "MenuItem",
-                              timeout=3.0)
+        if not popup_alg:
+            self._poll_uia_exists(grid, "Final solution", "MenuItem",
+                                  timeout=3.0)
         self._log_process_windows()
+        self._dump_popup_menus("after-algebraic")
         self._dump_identifiers(grid, "after-algebraic")
         # Algebraic submenu: 'Final solution' / 'Iterations'
         # (run-24 dump). There is NO literal "ALL ITERATIONS" menu
@@ -2693,14 +2906,18 @@ class ToraDriver:
         # optimal solution, which is what the E2E test asserts,
         # so click it first.
         clicked_final = False
-        try:
-            grid.child_window(title="Final solution",
-                              control_type="MenuItem",
-                              found_index=0).click_input()
-            self.log("clicked Final solution")
+        if self._popup_menu_pick("Final solution"):
+            self.log("clicked Final solution (win32 popup)")
             clicked_final = True
-        except Exception as e_fs:
-            self.log(f"Final solution click failed: {e_fs!r}")
+        else:
+            try:
+                grid.child_window(title="Final solution",
+                                  control_type="MenuItem",
+                                  found_index=0).click_input()
+                self.log("clicked Final solution")
+                clicked_final = True
+            except Exception as e_fs:
+                self.log(f"Final solution click failed: {e_fs!r}")
         self._wait_form_idle(grid)
         self._log_process_windows()
         self._dump_identifiers(grid, "after-final-solution")
@@ -3182,8 +3399,7 @@ class ToraDriver:
                         self._log_process_windows()
                         self._dump_identifiers(main, f"after-label5-{attempt_no}")
                         try:
-                            shot = os.path.join(os.path.dirname(self.workdir),
-                                                f"screenshot-after-label5-{attempt_no}.png")
+                            shot = self._diag_file(f"screenshot-after-label5-{attempt_no}.png")
                             img = main.capture_as_image()
                             if img is not None:
                                 img.save(shot)
@@ -3243,8 +3459,7 @@ class ToraDriver:
             self._log_process_windows()
             self._dump_identifiers(main, "after-select-file")
             try:
-                shot = os.path.join(os.path.dirname(self.workdir),
-                                    "screenshot-after-menu.png")
+                shot = self._diag_file("screenshot-after-menu.png")
                 img = main.capture_as_image()
                 if img is None:
                     self.log("after-menu screenshot: capture returned None")
@@ -3305,8 +3520,7 @@ class ToraDriver:
             self.log("input screen visible")
             self._dump_identifiers(grid, "input-screen")
             try:
-                shot = os.path.join(os.path.dirname(self.workdir),
-                                    "screenshot-input-screen.png")
+                shot = self._diag_file("screenshot-input-screen.png")
                 img = grid.capture_as_image()
                 if img is not None:
                     img.save(shot)
@@ -3403,12 +3617,15 @@ class ToraDriver:
             # 'Exit TORA' (run-21 dump) — NO iteration choice here.
             # Click 'Solve Problem' first; the ALL/NEXT ITERATION
             # choice comes after it.
-            try:
-                grid.child_window(title_re=".*Solve Problem.*",
-                                  control_type="MenuItem").click_input()
-                self.log("clicked Solve Problem")
-            except Exception as e_sp:
-                self.log(f"Solve Problem click failed: {e_sp!r}")
+            if self._popup_menu_pick("Solve Problem"):
+                self.log("clicked Solve Problem (win32 popup)")
+            else:
+                try:
+                    grid.child_window(title_re=".*Solve Problem.*",
+                                      control_type="MenuItem").click_input()
+                    self.log("clicked Solve Problem")
+                except Exception as e_sp:
+                    self.log(f"Solve Problem click failed: {e_sp!r}")
             self._wait_form_idle(grid)
             self._log_process_windows()
             self._dump_identifiers(grid, "after-solve-problem")
@@ -3623,8 +3840,7 @@ class ToraDriver:
                 return {"status": "at-output-screen", "app": app,
                         "form": locals().get("out_form3")}
             try:
-                shot = os.path.join(os.path.dirname(self.workdir),
-                                    "screenshot-output-screen.png")
+                shot = self._diag_file("screenshot-output-screen.png")
                 img = out_form3.capture_as_image()
                 if img is not None:
                     img.save(shot)
@@ -3937,6 +4153,13 @@ class ToraDriver:
                 return None
             form_rect = win32gui.GetWindowRect(main_hwnd)
             best = None
+            scale = _dpi_scale_factor()
+            # Geometry only, scaled by the display scale. A caption
+            # match is deliberately NOT used here: on a 125% display
+            # a BM_CLICK on the caption-matched radio checks it but
+            # TORA's Label5 click then opens no Open dialog, while the
+            # UIA click (DPI-independent, resolved by accessible name)
+            # works. No geometry match returns None -> UIA fallback.
             for (ch, cls, _t) in _win32_descendants(main_hwnd):
                 if cls != "ThunderRT6OptionButton":
                     continue
@@ -3947,8 +4170,9 @@ class ToraDriver:
                 except Exception:
                     continue
                 rel_top = r[1] - form_rect[1]
-                dist = abs(rel_top - 262)
-                if dist <= 20 and (best is None or dist < best[0]):
+                dist = abs(rel_top - 262 * scale)
+                if dist <= 20 * max(scale, 1.0) and (
+                        best is None or dist < best[0]):
                     best = (dist, ch)
             if best is None:
                 self.log("win32 Option2 lookup: no visible option "
@@ -4426,6 +4650,43 @@ class ToraDriver:
             self.log(f"print file evidence copy failed: {e!r}")
         return text
 
+    def restore_default_printer(self) -> None:
+        """Put the user's previous default printer back.
+
+        _PRINTER_SETUP_PS saves the default printer it replaces in
+        %LOCALAPPDATA%\\tora-mcp\\prev-default-printer.txt. This
+        restores it, but only while this driver's file printer is
+        still the default, and never raises. Set the environment
+        variable TORA_RESTORE_DEFAULT_PRINTER=0 to skip it (the
+        file printer then stays the default, as in older versions).
+        """
+        if not is_windows():
+            return
+        if os.environ.get("TORA_RESTORE_DEFAULT_PRINTER", "1") == "0":
+            return
+        try:
+            import win32print
+            prev_file = os.path.join(
+                os.environ.get("LOCALAPPDATA", ""), "tora-mcp",
+                "prev-default-printer.txt")
+            if not os.path.isfile(prev_file):
+                return
+            with open(prev_file, encoding="utf-8-sig") as f:
+                prev = f.read().strip()
+            if not prev or prev == self.printer_name:
+                return
+            if win32print.GetDefaultPrinter() != self.printer_name:
+                return
+            names = {p[2] for p in win32print.EnumPrinters(
+                win32print.PRINTER_ENUM_LOCAL
+                | win32print.PRINTER_ENUM_CONNECTIONS)}
+            if prev not in names:
+                return
+            win32print.SetDefaultPrinter(prev)
+            self.log(f"default printer restored to {prev!r}")
+        except Exception as e:
+            self.log(f"restore_default_printer failed (ignored): {e!r}")
+
     def close(self) -> None:
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
@@ -4434,3 +4695,4 @@ class ToraDriver:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         self.proc = None
+        self.restore_default_printer()
