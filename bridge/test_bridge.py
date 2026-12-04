@@ -327,6 +327,63 @@ class TestMcpSilentSwitch(unittest.TestCase):
         self.assertEqual(st["silent_menu_mech"], "p2")
 
 
+class TestToraStatusOcx(unittest.TestCase):
+    """tora_status() reports the VB6 controls like `tora_cli.py status`.
+
+    The OCX registry check, tora.exe lookup, platform and pywinauto are
+    all patched, so these run the same on any platform and never touch
+    the real registry or TORA.
+    """
+
+    def _status(self, *, missing, windows=True, tora="C:\\tora\\tora.exe",
+                pywinauto=True):
+        try:
+            import tora_mcp_server as m
+        except ImportError as e:  # mcp SDK not installed in this env
+            self.skipTest(f"mcp server not importable: {e}")
+        from unittest import mock
+        mods = {"pywinauto": mock.MagicMock()} if pywinauto else {
+            "pywinauto": None}
+        with mock.patch.object(m, "_missing_ocx", return_value=missing), \
+                mock.patch.object(m, "find_tora", return_value=tora), \
+                mock.patch.object(m, "is_windows", return_value=windows), \
+                mock.patch.dict(sys.modules, mods):
+            return m.tora_status(), m
+
+    def test_all_controls_registered_is_ready(self):
+        st, _m = self._status(missing=[])
+        self.assertIs(st["ocx_registered"], True)
+        self.assertEqual(st["driver"], "ready")
+        self.assertNotIn("missing_ocx", st)
+        self.assertNotIn("next", st)
+
+    def test_missing_control_needs_setup(self):
+        st, m = self._status(missing=["COMDLG32.OCX", "MSFLXGRD.OCX"])
+        self.assertIs(st["ocx_registered"], False)
+        self.assertEqual(st["driver"], "needs_setup")
+        self.assertEqual(st["missing_ocx"], ["COMDLG32.OCX", "MSFLXGRD.OCX"])
+        self.assertIn("regsvr32", st["next"])
+        self.assertIn("COMDLG32.OCX", st["next"])
+        # Same text as `tora_cli.py status` (one shared helper).
+        import tora_cli
+        self.assertEqual(st["next"], tora_cli.ocx_setup_hint(
+            ["COMDLG32.OCX", "MSFLXGRD.OCX"]))
+
+    def test_not_windows_stays_unavailable(self):
+        st, _m = self._status(missing=[], windows=False)
+        self.assertEqual(st["driver"], "unavailable_here")
+
+    def test_tora_not_found_stays_unavailable(self):
+        st, _m = self._status(missing=[], tora=None)
+        self.assertEqual(st["driver"], "unavailable_here")
+        self.assertFalse(st["tora_found"])
+
+    def test_pywinauto_missing_stays_unavailable(self):
+        st, _m = self._status(missing=[], pywinauto=False)
+        self.assertEqual(st["driver"], "unavailable_here")
+        self.assertFalse(st["pywinauto_installed"])
+
+
 PRINT_FIXTURE = os.path.join(HERE, "test-fixtures",
                              "tora-print-reddy-mikks.txt")
 
