@@ -1,4 +1,99 @@
-# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~14:32 WIB)
+# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~17:05 WIB)
+
+File: `tora-laptop-test-kit.zip`
+- sha256: `e837f6cb103ab50352c136e0ac7c2fb7aa33639247991b8c65573fe25ac82550`
+- Size: 8,822,059 bytes
+- Files: 124 (previous kit: 124 files, 8,819,360 bytes, sha256
+  `91d8cf39510c151319f79cac0e6bdd22d08645cc2bd0e8cbe35eef6aa1afb6e3`)
+- Uploaded to the PRIVATE proof repo: `kits/tora-laptop-test-kit.zip`
+  in KuroriShizuri/tora-e2e-proof (never the public repo — the kit
+  contains TORA binaries, commercial Pearson software).
+  Upload blob SHA: `d3bb4576a24a2bd54f44d2e81d50e0450d802a85`
+  (== `git hash-object` lokal, verified via Contents API).
+
+## What changed vs the previous kit (2026-12-04 ~14:32 WIB)
+
+The **E3 spooler fix, public HEAD `dbbd354…`** (Kiro laptop
+commit `be79e2e`, Opus verdict B+B1+B2, P1 0/20 on all four arms).
+6 bridge files changed inside the kit (old → new blob):
+`bridge/tora_driver.py` `3472926b…` → `11435c49…` (the E3
+launcher no longer runs its own printer setup — its worker does
+it, via Popen with `cancel_printer_setup()`; no-flight means an
+immediate synchronous setup instead of a 60 s dead wait),
+`bridge/tora_silent.py` `f5b2d475…` → `c17f801f…`
+(`warm_printer=(strategy != "e3")`), `bridge/test_case17_fix.py`
+`f6644d75…` → `dc93bf3a…` (9 new tests), `bridge/test_smoke_fix.py`
+`877dbb2f…` → `08d69a65…` (Popen mocks),
+`bridge/SHA-MANIFEST.json` `c3135288…` → `1dfe7020…`,
+`bridge/SHA-MANIFEST-PUBLIC.json` `2fafb55b…` → `63b50f6a…`.
+All other public bridge files are byte-identical to the previous
+kit; all kit-only extras unchanged. Vendor files under `target/`
+untouched (tora.exe 2006 sha256 `9a6e4f75…0881fe` + 2002 sha256
+`657b2223…187a5`, byte-identical).
+
+`CARA-JALANKAN-DI-LAPTOP.txt` rewritten: the "what's new" paragraph
+now names the E3 spooler fix + public HEAD `dbbd354` (was: CLI
+restore + pathfix + HEAD `8754255`); the rest (silent default,
+setup, baseline, CLI solve) unchanged. It also notes that
+concurrent MCP solves are still unreliable (Case 9) — serialize
+solves when reliability matters.
+
+## Verification (from the extracted zip, Linux)
+
+- `python3 bridge/test_tora_problem.py` — ALL TESTS PASSED.
+- `venv/bin/python -m pytest bridge -q` from the extract —
+  **335 passed, 16 skipped in 15.87s** (was 326/16 — the +9 are
+  the new E3 spooler tests; 16 skips unchanged).
+- Extracted tora.exe hashes: 2006
+  `9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`,
+  2002
+  `657b22231f0e4b95fcba5edda6e581c960d9bb22eb1de8a4a5939956c62187a5`.
+- Extracted key blobs (== pushed blobs): `bridge/tora_silent.py`
+  `c17f801ff682092777af1dbe83d01d4817960f12`,
+  `bridge/test_min_ip_echo.py` `ec387572…`,
+  `bridge/SHA-MANIFEST.json`
+  `1dfe702018a08c20a1e50345a37425fed2ef4a59`,
+  `bridge/SHA-MANIFEST-PUBLIC.json`
+  `63b50f6a953a835e4da98f4da1ca48462dc03643`,
+  `bridge/tora_driver.py` `11435c4982d50f3ac5a8a9c20b46bed23c04dd86`,
+  `bridge/tora_cli.py` `4bc51691…`, `bridge/tora_mcp_server.py`
+  `1e657e9d…`.
+
+Staging used for the rebuild: `/tmp/kit-rebuild6/staging`
+(extract of the previous kit + refreshed files; build script
+`kit-build8.py`); verification extract: `/tmp/kit-verify`.
+
+## GitHub Actions smoke test (kit itself, fork akunlombadata)
+
+Workflow `tora-kit-smoke.yml` (fork): checks out the fork, extracts
+`kits/tora-laptop-test-kit.zip`, runs `bridge/setup-windows.ps1`,
+one LP Reddy Mikks solve via CLI with the silent default, plus
+`test_tora_problem.py` and `test_windows.py` from the kit.
+
+**Run 47311712738 — conclusion SUCCESS (2026-12-04 ~17:01 WIB,
+job wall ~82 s).** Semua langkah success:
+- Extract kit: 124 files (workflow asserts 124).
+- One-click setup from the kit: success.
+- CLI solve LP Reddy Mikks, silent default: **optimal, z=21.0,
+  Exterior=3.0, Interior=1.5, fully_silent=true,
+  passed_zero_steal=true, fallback=null, steal_count=0**.
+  Worker printer setup took 11.9 s and finished at the
+  save-dialog step (before solve-problem) — the B behaviour:
+  only the worker sets the printer up.
+- `test_tora_problem.py`: **ALL TESTS PASSED**.
+- `test_windows.py`: **PASS** (11/11 checks; Python 3.12.10,
+  pywinauto 0.6.9, mcp present, tora.exe 2006 build
+  `9a6e4f75fb82…`, z=21.0).
+- Kit blob at the fork (synced from upstream before dispatch)
+  verified == `d3bb4576…` (the uploaded new kit) — the smoke ran
+  exactly this kit.
+- Bukti: `gh-proof-run/kit-smoke-e3/` (RUN.json, artifact
+  `tora-kit-smoke` — kit-solve-lp.json, kit-test-problem.txt,
+  kit-test-windows.txt, test_windows_result.json).
+
+---
+
+## Previous kit (rebuild 2026-12-04 ~14:32 WIB)
 
 File: `tora-laptop-test-kit.zip`
 - sha256: `91d8cf39510c151319f79cac0e6bdd22d08645cc2bd0e8cbe35eef6aa1afb6e3`
