@@ -115,7 +115,7 @@
     "bridge/probe_transport_solve.py": "3f4f0327f551a2ee49504794ba29a9d5862edf33",
     "bridge/probe_transport_solve2.py": "7e8e7fcbe4e878df7f07a93f97fb037542825fe4",
     "bridge/probe_transport_vary.py": "36fc904ec71a7d8e103d3dc56005725784995954",
-    "bridge/test_bridge.py": "e97d656fc118c38b980887b7c591c2657830ef13",
+    "bridge/test_bridge.py": "845f4b68eb47a4c2b8eef4519d5c30201983286d",
     "bridge/test_case17_fix.py": "f6644d75e0c3fbb5a38e3fd908673dbd5df78569",
     "bridge/test_case17_fix2.py": "5c4499860c59360dd35a25f4723e2f13fb65aad0",
     "bridge/test_fix2.py": "4b8d65c7437ba087087a15890742896dec8f6050",
@@ -131,13 +131,13 @@
     "bridge/test_tora_problem.py": "dac5ddda4eb49c9d04d8da5404c8f62dec203751",
     "bridge/test_win32_attribution.py": "3b5854c5c91f0b206b3619b34b5aead70312aca3",
     "bridge/test_windows.py": "cbb370b4be5aee30989753018b1121abc5603e38",
-    "bridge/tora_cli.py": "7852b402c7219b6c92cd61e935c595c064a34cc0",
+    "bridge/tora_cli.py": "4bc51691f6b1536178d2e4fff470f0389d0b629b",
     "bridge/tora_driver.py": "3472926bc8666401e21f505527f63624f53557f8",
-    "bridge/tora_mcp_server.py": "caaa2bb88557b53f6d3ec458bf6e3d4dfa4c5228",
+    "bridge/tora_mcp_server.py": "1e657e9d4c2880e01dc3882678007891ee42fd65",
     "bridge/tora_problem.py": "238e0314651680cf85df0688970cfaa6964344d2",
     "bridge/tora_silent.py": "850176a586d088a7eebe8cc944deee3bcc56be28",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T03:05:59Z",
+  "generated": "2026-12-04T03:33:47Z",
   "note": "Pinned bridge blobs for the Opus #11 \u00a7B-1 per-run SHA evidence. Regenerate with gen_sha_manifest.py after any bridge edit; never hand-edit."
 }
