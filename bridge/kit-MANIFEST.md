@@ -1,4 +1,190 @@
-# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~08:42 WIB)
+# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~13:28 WIB)
+
+File: `tora-laptop-test-kit.zip`
+- sha256: `2bf78fda349ee92f668fe947d196de552b75951fcddf7c0507bb0d35dde1e11a`
+- Size: 8,819,027 bytes
+- Files: 124 (previous kit: 124 files, 8,818,535 bytes, sha256
+  `623910b9a329c8d247dbb50817a15b0e1af2c0060ae09b350ea741cdda361608`)
+- Uploaded to the PRIVATE proof repo: `kits/tora-laptop-test-kit.zip`
+  in KuroriShizuri/tora-e2e-proof (never the public repo — the kit
+  contains TORA binaries, commercial Pearson software).
+  Upload blob SHA: `158c52d1e20467a5f8377832d7d3e81e8cd8984a`
+  (== `git hash-object` lokal, verified via Contents API).
+
+## What changed vs the previous kit (2026-12-04 ~10:38 WIB)
+
+The **silent-shot patch, public HEAD `3ca148d…`** (Kiro laptop
+commit `4acfb59`). 3 bridge files changed inside the kit
+(old → new blob): `bridge/tora_silent.py` `850176a5…` →
+`4bb50cb8…` (opt-in `_silent_shot("output")` hook after All
+Iterations, CLI `--output-shot`, default off; `_silent_shot`
+without bitblt — printwindow then wm_print only),
+`bridge/SHA-MANIFEST.json` `a8b517ca…` → `f8a0a329…`,
+`bridge/SHA-MANIFEST-PUBLIC.json` `9c3111ac…` → `a80bf917…`.
+All other public bridge files are byte-identical to the previous
+kit; all kit-only extras unchanged. Vendor files under `target/`
+untouched (tora.exe 2006 sha256 `9a6e4f75…0881fe` + 2002 sha256
+`657b2223…187a5`, byte-identical).
+
+`CARA-JALANKAN-DI-LAPTOP.txt` rewritten: the "what's new" paragraph
+now names the silent-shot patch + public HEAD `3ca148d`
+(was: OCX `tora_status` patch + HEAD `161d3aa0`); the rest (silent
+default, setup, baseline, CLI solve) unchanged.
+
+## Verification (from the extracted zip, Linux)
+
+- `python3 bridge/test_tora_problem.py` — ALL TESTS PASSED.
+- `venv/bin/python -m pytest bridge -q` from the extract —
+  **326 passed, 16 skipped in 16.16s** (same numbers as the OCX
+  kit — this patch adds no tests; 16 skips unchanged).
+- Extracted tora.exe hashes: 2006
+  `9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`,
+  2002
+  `657b22231f0e4b95fcba5edda6e581c960d9bb22eb1de8a4a5939956c62187a5`.
+- Extracted key blobs (== pushed blobs): `bridge/tora_silent.py`
+  `4bb50cb88e18ece9971e6f55ae7043e72c6edf1f`,
+  `bridge/test_min_ip_echo.py` `ec387572…`,
+  `bridge/SHA-MANIFEST.json`
+  `f8a0a329…`, `bridge/SHA-MANIFEST-PUBLIC.json`
+  `a80bf917…`, `bridge/tora_driver.py` `3472926b…`,
+  `bridge/tora_cli.py` `4bc51691…`, `bridge/tora_mcp_server.py`
+  `1e657e9d…`.
+
+Staging used for the rebuild: `/tmp/kit-rebuild5/staging`
+(extract of the previous kit + refreshed files; build script
+`kit-build6.py`); verification extract: `/tmp/kit-verify-new`.
+
+## GitHub Actions smoke test (kit itself, fork akunlombadata)
+
+Workflow `tora-kit-smoke.yml` (fork): checks out the fork, extracts
+`kits/tora-laptop-test-kit.zip`, runs `bridge/setup-windows.ps1`,
+one LP Reddy Mikks solve via CLI with the silent default, plus
+`test_tora_problem.py` and `test_windows.py` from the kit.
+
+**Run 47281772281 — conclusion SUCCESS (2026-12-04 ~13:31 WIB,
+job wall ~2 menit).** Semua langkah success:
+- Extract kit: 124 files (workflow asserts 124).
+- One-click setup from the kit: success.
+- CLI solve LP Reddy Mikks, silent default: **optimal, z=21.0,
+  Exterior=3.0, Interior=1.5, fully_silent=true,
+  passed_zero_steal=true, fallback=null, steal_count=0**.
+- `test_tora_problem.py`: **ALL TESTS PASSED**.
+- `test_windows.py`: **PASS** (11/11 checks; Python 3.12.10,
+  pywinauto 0.6.9, mcp present, tora.exe 2006 build
+  `9a6e4f75fb82…`, z=21.0).
+- Kit blob at the fork (synced from upstream before dispatch)
+  verified == `158c52d1…` (the uploaded new kit) — the smoke ran
+  exactly this kit.
+- Bukti: `gh-proof-run/kit-smoke-output-shot/` (artifact
+  `tora-kit-smoke` — kit-solve-lp.json, kit-test-problem.txt,
+  kit-test-windows.txt).
+
+---
+
+## Previous kit (rebuild 2026-12-04 ~10:38 WIB)
+
+File: `tora-laptop-test-kit.zip`
+- sha256: `623910b9a329c8d247dbb50817a15b0e1af2c0060ae09b350ea741cdda361608`
+- Size: 8,818,535 bytes
+- Files: 124 (previous kit: 124 files, 8,817,514 bytes, sha256
+  `718b06a6dacbe47781947c5e6bfd9d8f8eeb6bdbd37e5464182ad3a5bde687d1`)
+- Uploaded to the PRIVATE proof repo: `kits/tora-laptop-test-kit.zip`
+  in KuroriShizuri/tora-e2e-proof (never the public repo — the kit
+  contains TORA binaries, commercial Pearson software).
+  Upload blob SHA: `3fae5882761a572ea09b34ca23158b19f0168485`
+  (== `git hash-object` lokal, verified via Contents API).
+
+## What changed vs the previous kit (2026-12-04 ~08:42 WIB)
+
+The **OCX `tora_status` patch, public HEAD `161d3aa0…`** (Kiro
+laptop commit `67c1e3c`). 5 bridge files changed inside the kit
+(old → new blob): `bridge/tora_cli.py` `7852b402…` →
+`4bc51691…` (regsvr32 hint text moved into the shared helper
+`ocx_setup_hint()`; CLI output unchanged), `bridge/tora_mcp_server.py`
+`caaa2bb8…` → `1e657e9d…` (`tora_status()` now reports
+`ocx_registered` + driver `ready` / `needs_setup` /
+`unavailable_here`, with `missing_ocx` + `next` when a control is
+missing), `bridge/test_bridge.py` `e97d656f…` → `845f4b68…`
+(new `TestToraStatusOcx`, 5 cases), `bridge/SHA-MANIFEST.json`
+`a1bb662c…` → `a8b517ca…`, `bridge/SHA-MANIFEST-PUBLIC.json`
+`b4b417bf…` → `9c3111ac…`. All other public bridge files are
+byte-identical to the previous kit; all kit-only extras unchanged.
+Vendor files under `target/` untouched (tora.exe 2006 sha256
+`9a6e4f75…0881fe` + 2002 sha256 `657b2223…187a5`,
+byte-identical). One pre-existing entry carried over from the old
+kit unchanged: `bridge/experiments/__pycache__/make_variants.cpython-312.pyc`
+(stale .pyc, was already in the 08:42 kit).
+
+`CARA-JALANKAN-DI-LAPTOP.txt` rewritten: the "what's new" paragraph
+now names the OCX `tora_status` patch + public HEAD `161d3aa0`
+(was: laptop fix + HEAD `9beb4f5a`); the rest (silent default,
+setup, baseline, CLI solve) unchanged.
+
+NOTE: this `kit-MANIFEST.md` update is LOCAL ONLY for now (same
+pattern as the laptop round) — the public repo still pins this
+file's blob `7be724ae…` (the 08:42 kit). Push it with the next
+public round (regenerate the public manifest then, so it pins the
+new blob).
+
+## Verification (from the extracted zip, Linux)
+
+- `python3 bridge/test_tora_problem.py` — ALL TESTS PASSED.
+- `venv/bin/python -m pytest bridge -q` from the extract —
+  **326 passed, 16 skipped in 16.08s** (was 321/16 — the +5 are
+  the new `TestToraStatusOcx` cases; 16 skips unchanged).
+- Extracted tora.exe hashes: 2006
+  `9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`,
+  2002
+  `657b22231f0e4b95fcba5edda6e581c960d9bb22eb1de8a4a5939956c62187a5`.
+- Extracted key blobs (== pushed blobs): `bridge/tora_silent.py`
+  `850176a586d088a7eebe8cc944deee3bcc56be28`,
+  `bridge/tora_driver.py`
+  `3472926bc8666401e21f505527f63624f53557f8`,
+  `bridge/tora_cli.py`
+  `4bc51691f6b1536178d2e4fff470f0389d0b629b`,
+  `bridge/tora_mcp_server.py`
+  `1e657e9d4c2880e01dc3882678007891ee42fd65`,
+  `bridge/test_bridge.py`
+  `845f4b68eb47a4c2b8eef4519d5c30201983286d`,
+  `bridge/SHA-MANIFEST.json`
+  `a8b517ca939fef3fcc6f079cf7be78434a240ccd`,
+  `bridge/SHA-MANIFEST-PUBLIC.json`
+  `9c3111acf1434b3dbb02d77d077cae4f98487f28`.
+
+Staging used for the rebuild: `/tmp/kit-rebuild5/staging`
+(extract of the previous kit + refreshed files; build script
+`kit-build5.py`, adapted from `kit-build4.py`: updated HEAD,
+blob checks, and CARA text); verification extract:
+`/tmp/kit-verify5`.
+
+## GitHub Actions smoke test (kit itself, fork akunlombadata)
+
+Workflow `tora-kit-smoke.yml` (fork): checks out the fork, extracts
+`kits/tora-laptop-test-kit.zip`, runs `bridge/setup-windows.ps1`,
+one LP Reddy Mikks solve via CLI with the silent default, plus
+`test_tora_problem.py` and `test_windows.py` from the kit.
+
+**Run 47260872165 — conclusion SUCCESS (2026-12-04 ~10:40 WIB,
+job wall ~80 s).** Semua langkah success:
+- Extract kit: 124 files (workflow asserts 124).
+- One-click setup from the kit: success (OCX ter-register,
+  `tora_cli.py status` ready).
+- CLI solve LP Reddy Mikks, silent default: **optimal, z=21.0,
+  Exterior=3.0, Interior=1.5, fully_silent=true,
+  passed_zero_steal=true, fallback=null, steal_count=0**.
+- `test_tora_problem.py`: **ALL TESTS PASSED**.
+- `test_windows.py`: **PASS** (tora.exe 2006 build
+  `9a6e4f75fb82…`, z=21.0).
+- Kit blob at the fork smoke HEAD (`b430b496…`) verified ==
+  `3fae5882…` (the uploaded new kit) — the smoke ran exactly
+  this kit.
+- Bukti: `gh-proof-run/kit-smoke-ocx/` (RUN.json, artifact
+  `tora-kit-smoke` — kit-solve-lp.json, kit-test-problem.txt,
+  kit-test-windows.txt).
+
+---
+
+## Previous kit (rebuild 2026-12-04 ~08:42 WIB)
 
 File: `tora-laptop-test-kit.zip`
 - sha256: `718b06a6dacbe47781947c5e6bfd9d8f8eeb6bdbd37e5464182ad3a5bde687d1`
@@ -83,8 +269,6 @@ verification extract: `/tmp/kit-verify4`.
 
 NOT run for this rebuild — parent runs it after the fork sync
 (same workflow `tora-kit-smoke.yml` as the previous kit).
-
----
 
 ## Previous kit (rebuild 2026-12-04 ~06:15 WIB)
 
