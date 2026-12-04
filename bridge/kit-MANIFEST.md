@@ -1,13 +1,109 @@
-# TORA laptop test kit — MANIFEST (rebuild 2026-12-02 ~10:24 WIB)
+# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~06:15 WIB)
 
 File: `tora-laptop-test-kit.zip`
-- sha256: `b754d7b5d5f7ce7376250303f9f39b34b69f5b6ae842f4c464f9d1dcd570e1c7`
-- Size: 8,446,864 bytes
-- Files: 77 (previous kit: 77 files, 8,439,655 bytes, sha256
-  `1772205894d856a3337d46fde36d51ad19f36a3935730316ec596182adffa157`)
+- sha256: `64466fcf00f207b3277d0ff37050b8b508963b08f912cf5200b22d0d34dc4325`
+- Size: 8,810,449 bytes
+- Files: 124 (previous kit: 77 files, 8,446,864 bytes, sha256
+  `b754d7b5d5f7ce7376250303f9f39b34b69f5b6ae842f4c464f9d1dcd570e1c7`)
 - Uploaded to the PRIVATE proof repo: `kits/tora-laptop-test-kit.zip`
   in KuroriShizuri/tora-e2e-proof (never the public repo — the kit
   contains TORA binaries, commercial Pearson software).
+
+## What changed vs the previous kit (2026-12-02 ~10:24 WIB)
+
+The driver is now the **silent E3+P2 build, freeze v6r8r3** — the
+exact code pushed to the public repo (KuroriShizuri/tora-mcp, HEAD
+`5566877a…`, tree 154 blobs; Opus #15 B1 closed, post-push
+validation 3/3). Silent is the DEFAULT in every solve (MCP + CLI);
+`--visible` only if you want to watch TORA's window. Key blobs
+inside the kit (== pushed blobs): `bridge/tora_silent.py`
+`96179fba…`, `bridge/test_min_ip_echo.py` `ec387572…`,
+`bridge/SHA-MANIFEST.json` `536af869…`,
+`bridge/SHA-MANIFEST-PUBLIC.json` `d4ec8626…`,
+`bridge/tora_driver.py` `a85e3786…`, `bridge/tora_problem.py`
+`238e0314…` (unchanged since the visible era, same blob as public).
+
+Kit contents = the full public bridge (47 manifest files) + kit-only
+extras from local `bridge/`: `BRIDGE-TEST.md`, `README.md`,
+`TEST-EVIDENCE.md`, `diag_tora.py`, `setup-windows.ps1`,
+`test-template.txt`, `probe_format_variants.py`,
+`probe_infeasible_screen.py`, `probe_transport_grid.py`,
+`test_parse_output.py`, `test_tora_problem.py`, `test_windows.py`,
+`configs/`, `experiments/`, `test-fixtures/` (7 prints). New in this
+kit vs the old one: `tora_silent.py` + the stress-test probes and
+tests (`test_silent*.py`, `test_guided_limits.py`,
+`test_q4_dialogs.py`, `test_min_ip_echo.py`, `test_case17_fix*.py`,
+`test_fix2.py`, `test_win32_attribution.py`, `test_smoke_fix.py`,
+`probe_p0_cases.py`, `probe_p1_*.py`, `probe_min_ip.py`,
+`probe_silent_*.py`, `gen_sha_manifest.py`, `verify_code_sha.py`,
+`SHA-MANIFEST*.json`). Vendor files under `target/` untouched
+(tora.exe 2006 sha256 `9a6e4f75…0881fe` + 2002 sha256
+`657b2223…187a5`, byte-identical to the old kit).
+
+One fix in this kit (not yet in the public repo):
+`bridge/setup-windows.ps1` now also looks for the vendor files in
+`target/arsip-1/cab-extracted/` (the kit's layout) before falling
+back to the kit root. Previously the script only checked `vendor/`
+and the kit root, so it could not find TORA inside the kit as
+shipped. The proof-repo usage is unaffected (`vendor/` is still
+checked first).
+
+`CARA-JALANKAN-DI-LAPTOP.txt` rewritten: silent is the default, the
+CLI silent solve is documented, and the result file is
+`bridge\test_windows_result.json`. The user will NOT run this kit
+on their laptop (their call, 2026-12-04 06:11 WIB) — the kit is
+validated instead by the GitHub Actions smoke test below.
+
+## Verification (from the extracted zip, Linux)
+
+- `python3 bridge/test_tora_problem.py` — ALL TESTS PASSED.
+- `venv/bin/python -m pytest bridge -q` from the extract —
+  **321 passed, 16 skipped in 17.27s** (exactly the S3 sim numbers;
+  16 skips = 1 Windows-only + 4 venv + 11 fixture-absent).
+- `python3 -m unittest discover -s bridge -p "test_*.py"` —
+  **Ran 304 tests, OK (skipped=17)** (previous kit: 87).
+- Extracted `bridge/tora_silent.py`: git hash-object
+  `96179fba54b3d33627bf273fb0d55ecebc6fbade` (== pushed blob).
+- `setup-windows.ps1` present, contains the `cab-extracted`
+  fallback. `CARA-JALANKAN-DI-LAPTOP.txt` present and current.
+
+Staging used for the rebuild: `/tmp/kit-rebuild3/staging`
+(extract of the previous kit + refreshed files; build script
+`kit-build3.py`); verification extract: `/tmp/kit-verify3`.
+
+## GitHub Actions smoke test (kit itself, fork akunlombadata)
+
+Workflow `tora-kit-smoke.yml` (fork): checks out the fork, extracts
+`kits/tora-laptop-test-kit.zip`, runs `bridge/setup-windows.ps1`,
+one LP Reddy Mikks solve via CLI with the silent default, plus
+`test_tora_problem.py` and `test_windows.py` from the kit.
+
+**Run 47225646172 — conclusion SUCCESS (2026-12-04 ~06:16 WIB,
+job wall 65 s, ~2,2 menit tertagih).** Semua langkah success:
+- Extract kit: 124 files.
+- One-click setup from the kit: success (23 dtk — vendor files
+  ditemukan via fallback `target/arsip-1/cab-extracted/` yang baru,
+  OCX ter-register, pip install, `tora_cli.py status` ready).
+- CLI solve LP Reddy Mikks, silent default: **optimal, z=21.0,
+  Exterior=3.0, Interior=1.5, 19,06 dtk, fully_silent=true,
+  passed_zero_steal=true, fallback=null**.
+- `test_tora_problem.py`: **ALL TESTS PASSED**.
+- `test_windows.py`: **PASS** (11/11 checks; Python 3.12.10,
+  pywinauto 0.6.9, mcp present, tora.exe 2006 build
+  `9a6e4f75fb82…`, z=21.0).
+- Bukti: `gh-proof-run/kit-smoke/` (RUN.json, artifact
+  `tora-kit-smoke` — kit-solve-lp.json, kit-test-problem.txt,
+  kit-test-windows.txt, test_windows_result.json).
+
+Catatan: log solve mencatat `Add-Printer FAIL: The specified
+printer already exists` dari background printer warm-up (printer
+sudah dibuat setup-windows.ps1 beberapa detik sebelumnya) — tidak
+mengganggu solve (exit 0, jawaban benar, 0 steal). Juga
+`GetGUIThreadInfo returned FALSE` yang sudah diketahui (diagnostik
+popup-mode saja, P2 tetap jalan).
+
+---
+
 
 ## What changed vs the previous kit (2026-12-02 ~08:13 WIB)
 
