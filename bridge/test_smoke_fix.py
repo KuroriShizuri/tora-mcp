@@ -39,7 +39,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
 from unittest import mock
 
@@ -125,20 +124,27 @@ class TestPrintuiSetupBehaviour(unittest.TestCase):
         key = (drv.printer_name, os.path.join(tmp, "tora-out.txt"))
         calls = []
 
-        def _fake_run(cmd, **kw):
-            calls.append(cmd)
-            return types.SimpleNamespace(
-                returncode=0,
-                stdout=("STEP Add-PrinterDriver OK\n"
+        class _FakePopen:
+            # B2: the setup runs through Popen (so a still-running
+            # setup can be cancelled); same command as before.
+            def __init__(self, cmd, **kw):
+                calls.append(cmd)
+                self.pid = 4242
+                self.returncode = 0
+
+            def communicate(self, timeout=None):
+                return ("STEP Add-PrinterDriver OK\n"
                         "STEP Add-PrinterPort OK\n"
                         "STEP Add-Printer OK\n"
                         "STEP Set-Default OK\n"
                         "STEP Sweep-PrintUI OK (0 swept)\n"
-                        "SETUP OK\n"),
-                stderr="")
+                        "SETUP OK\n", "")
+
+            def poll(self):
+                return self.returncode
 
         try:
-            with mock.patch.object(subprocess, "run", _fake_run):
+            with mock.patch.object(subprocess, "Popen", _FakePopen):
                 txt = drv._setup_file_printer_sync()
         finally:
             dmod._PRINTER_READY_CACHE.pop(key, None)
