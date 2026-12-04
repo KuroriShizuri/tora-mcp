@@ -53,7 +53,7 @@ KNOWN_EXPORTS = {
         "GetDlgCtrlID", "GetForegroundWindow", "GetGUIThreadInfo",
         "GetMenu", "GetMenuItemCount", "GetMenuItemID",
         "GetMenuItemInfoW", "GetMenuItemRect", "GetMenuState",
-        "GetMenuStringW", "GetSubMenu", "GetThreadDesktop",
+        "GetMenuStringW", "GetParent", "GetSubMenu", "GetThreadDesktop",
         "GetUserObjectInformationW", "GetWindowDC",
         "GetWindowLongW", "GetWindowRect", "GetWindowTextLengthW",
         "GetWindowTextW", "GetWindowThreadProcessId", "IsWindow",
