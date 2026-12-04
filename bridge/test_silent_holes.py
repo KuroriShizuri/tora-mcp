@@ -313,6 +313,72 @@ class TestLPDuality(unittest.TestCase):
                 "LINEAR PROGRAMMING OUTPUT SUMMARY\nObjective Value = 21\n")
 
 
+class TestOptimalityRecomputedReducedCosts(unittest.TestCase):
+    """validate_lp_optimality must recompute reduced costs from
+    the REQUEST's objective (rc_j = c_j - sum_i a_ij*y_i), not
+    trust the print's reduced costs (Opus review of the
+    _echo_numbers fix: request (20000, 100000) on the A-B print
+    passes echo + strong duality with printed rc 0,0).
+    """
+
+    def _problem_ab(self, obj):
+        return LPProblem(title="Produksi A B", sense="Maximize",
+                         var_names=["A", "B"], objective=list(obj),
+                         constraints=[LPConstraint([2.0, 1.0], "<=", 100.0),
+                                      LPConstraint([1.0, 2.0], "<=", 80.0)])
+
+    def _raw_ab(self):
+        return "\n".join([
+            "LINEAR PROGRAMMING OUTPUT SUMMARY",
+            "Title: Produksi A B",
+            "Objective Value =  2800000",
+            "                          ***Sensitivity Analysis***",
+            "  Variable               Current Obj Coef Min Obj Coef Max Obj Coeff Reduced Cost",
+            "          x1: A           50000,00    20000,00    80000,00        0,00",
+            "          x2: B           40000,00    25000,00   100000,00        0,00",
+            "          Constraint   Current RHS     Min RHS     Max RHS  Dual Price",
+            "          1 (<)             100,00       40,00      160,00    20000,00",
+            "          2 (<)              80,00       50,00      200,00    10000,00"])
+
+    def _parsed_ab(self):
+        return {"variables": {"A": 40.0, "B": 20.0},
+                "objective_value": 2800000.0}
+
+    def test_true_objective_passes_with_zero_recomputed_rc(self):
+        out = ts.validate_lp_optimality(
+            self._problem_ab([50000.0, 40000.0]),
+            self._parsed_ab(), self._raw_ab())
+        self.assertEqual(out["reduced_costs"], {"A": 0.0, "B": 0.0})
+        self.assertEqual(out["dual_objective"], 2800000.0)
+
+    def test_wrong_objective_20000_100000_rejected(self):
+        # Recomputed rc are [-30000, 60000]: not dual-feasible,
+        # although echo + strong duality both pass.
+        with self.assertRaises(ValueError):
+            ts.validate_lp_optimality(
+                self._problem_ab([20000.0, 100000.0]),
+                self._parsed_ab(), self._raw_ab())
+
+    def test_swapped_objective_rejected(self):
+        # Recomputed rc are [-10000, 10000]: B is dual-infeasible.
+        with self.assertRaises(ValueError):
+            ts.validate_lp_optimality(
+                self._problem_ab([40000.0, 50000.0]),
+                self._parsed_ab(), self._raw_ab())
+
+    def test_missing_dual_price_raises_value_error(self):
+        # A print missing one dual price must raise ValueError
+        # ("dual prices missing"), not KeyError from the
+        # recompute loop (re-review condition, Putaran 2).
+        raw = "\n".join(
+            line for line in self._raw_ab().split("\n")
+            if "2 (<)" not in line)
+        with self.assertRaisesRegex(ValueError, "dual prices missing"):
+            ts.validate_lp_optimality(
+                self._problem_ab([50000.0, 40000.0]),
+                self._parsed_ab(), raw)
+
+
 def _ip_opus_case8():
     return IPProblem(
         title="IP B&B", sense="Maximize", var_names=["x1", "x2"],
@@ -596,6 +662,70 @@ class TestEchoAndModelType(unittest.TestCase):
                                   os.path.join(HERE, "test-template.txt"))
         self.assertIn("matched", ev["title"])
         self.assertIn("matched", ev["numeric"])
+
+
+# ---------------------------------------------------------------- H3/H4
+# (Case 7b: wide objective coefficients)
+class TestEchoWideObjectiveCoefficients(unittest.TestCase):
+    """Line 16 of the A-B blind print (run2): TORA prints
+    "Maximize" vertically over the objective-coefficient column,
+    so 50000,00 + 40000,00 merge into the unconvertible token
+    "0,0040000,00". _echo_numbers must skip it (not raise) and
+    the Case 7 whole-print re-check must decide. The line is
+    stored verbatim in test-fixtures (extracted mechanically
+    from the Opus package, never retyped).
+    """
+    LINE16 = os.path.join(HERE, "test-fixtures",
+                          "echo-wide-objective-line16.txt")
+
+    def _line16(self):
+        with open(self.LINE16, "rb") as f:
+            return f.read().decode("latin-1")
+
+    def _print_ab(self, title="Produksi A B"):
+        lines = ["TORA Optimization System",
+                 "LINEAR PROGRAM -- ORIGINAL DATA",
+                 f"Title: {title}",
+                 self._line16(),
+                 "( 1)   2,00    1,00      <=  100,00",
+                 "( 2)   1,00    2,00      <=   80,00",
+                 "Lower Bound 0.00    0.00",
+                 "LINEAR PROGRAMMING OUTPUT SUMMARY",
+                 f"Title: {title}",
+                 "Final Iteration No.:  3",
+                 "Objective Value =  2800000",
+                 "Variable           Value   Obj Coeff  Obj Val Contrib",
+                 "        x1: A              40,00    50000,00  2000000,00",
+                 "        x2: B              20,00    40000,00   800000,00"]
+        return "\n".join(lines)
+
+    def _problem_ab(self, d, obj):
+        p = LPProblem(title="Produksi A B", sense="Maximize",
+                      var_names=["A", "B"], objective=list(obj),
+                      constraints=[LPConstraint([2.0, 1.0], "<=", 100.0),
+                                   LPConstraint([1.0, 2.0], "<=", 80.0)])
+        path = os.path.join(d, "case-ab.txt")
+        p.to_file(path)
+        return path
+
+    def test_line16_does_not_raise(self):
+        # The merged token "0,0040000,00" used to raise
+        # ValueError in _f; it is now skipped.
+        out = ts._echo_numbers(self._line16())
+        self.assertEqual(out, [5.0, 0.0, 0.0, 0.0])
+
+    def test_ab_case_passes_with_two_recovered(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self._problem_ab(d, [50000.0, 40000.0])
+            ev = ts._check_input_echo(self._print_ab(), "lp", path)
+            self.assertIn("2 of 10 values recovered", ev["numeric"])
+
+    def test_absent_objective_still_rejected(self):
+        # 60000 appears nowhere in the print: fail-closed.
+        with tempfile.TemporaryDirectory() as d:
+            path = self._problem_ab(d, [60000.0, 40000.0])
+            with self.assertRaises(ValueError):
+                ts._check_input_echo(self._print_ab(), "lp", path)
 
 
 # ---------------------------------------------------------------- H12
