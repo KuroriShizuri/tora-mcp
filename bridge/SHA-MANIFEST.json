@@ -1,5 +1,6 @@
 {
   "files": {
+    "bridge/conftest.py": "fbbb24ec7d09b1f980058c3460108175a1d91df6",
     "bridge/diag_tora.py": "7572a78f1d9c744de6dc9d7c758d395537543496",
     "bridge/experiments/make_variants.py": "d97a285e40bb95da6d6cc08dc895d09ed41ebb63",
     "bridge/fix10_any_form_buttons.py": "eccb54bc39ad41cec3b5de31be463fa030a5be83",
@@ -138,6 +139,6 @@
     "bridge/tora_silent.py": "7abf813a088c65aa52ec3a62cf07b1fcaf0cd49f",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T11:56:15Z",
+  "generated": "2026-12-04T12:42:23Z",
   "note": "Pinned bridge blobs for the Opus #11 \u00a7B-1 per-run SHA evidence. Regenerate with gen_sha_manifest.py after any bridge edit; never hand-edit."
 }
