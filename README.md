@@ -144,7 +144,11 @@ python bridge\tora_cli.py status          # check driver availability
   after each solve. Set `TORA_RESTORE_DEFAULT_PRINTER=0` to leave the
   file printer as the default (older behaviour). Creating the printer
   is idempotent: an existing `ToraTextOut` with the right port is
-  reused.
+  reused. Only the process that prints sets the printer up: the E3
+  launcher no longer runs its own setup (its worker does), a visible
+  fallback sets its printer up on demand without a 60 s wait, and a
+  setup still running when a solve ends is stopped before the default
+  printer is restored.
 - **Diagnostics.** Screenshots and UIA dumps are written to a
   `diagnostics/` folder next to the working directory (git-ignored).
 - **`tora_cli.py diagnose [--file problem.txt]`** runs each check on
@@ -258,6 +262,10 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
   It is a runner-timing flake, not a wrong answer — re-running
   the same solve on the same code succeeds with 0 timeouts. If
   you see it, just retry the solve.
+- **Concurrent MCP solves are still unreliable (Case 9):** the
+  hidden-desktop name is shared across calls and the printer
+  spooler is slow under concurrency, so serialize solves when
+  reliability matters.
 - **User-guided B&B (IP):** node choices use PostMessage to the
   grid hwnd with coordinates derived from the runtime RECT.
   Every choice must be verified by TORA state (caption, dialog,
