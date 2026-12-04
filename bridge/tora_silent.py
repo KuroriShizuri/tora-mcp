@@ -3393,7 +3393,18 @@ def _echo_numbers(section):
     clean = re.sub(r"x\d+\s*:", " ", section)
     clean = re.sub(r"\(\s*\d+\)", " ", clean)
     clean = re.sub(r"x\d+", " ", clean)
-    return [_f(x) for x in re.findall(_NUM, clean)]
+    # A token _f cannot convert is skipped, not raised: two wide
+    # objective coefficients can merge under the vertical sense
+    # word ("0,0040000,00" from 50000,00 + 40000,00). Skipping it
+    # leaves the value missing from the pool, so the caller's
+    # whole-print re-check (Case 7) decides, as for any garble.
+    out = []
+    for x in re.findall(_NUM, clean):
+        try:
+            out.append(_f(x))
+        except ValueError:
+            continue
+    return out
 
 
 def _load_problem(solve_mode, problem_path):
@@ -3629,7 +3640,13 @@ def validate_lp_optimality(problem, parsed, raw, tol=0.01):
     its upper bound may carry a reduced cost of the "wrong"
     sign, absorbed by the bound dual), x_j * rc_j == 0 off the
     bound, and strong duality b^T y == z when no bound dual is
-    active. Tolerances are widened by the 2-decimal print
+    active. Reduced costs are RECOMPUTED from the request's
+    objective (rc_j = c_j - sum_i a_ij * y_i) with the print's
+    dual prices — the printed reduced costs belong to the
+    print's own objective and are not trusted (a wrong request
+    objective otherwise passes when the echo check falls back
+    to the position-blind whole-print re-check, Case 7).
+    Tolerances are widened by the 2-decimal print
     rounding (0.005 per printed dual price). Raises ValueError
     on any violation; returns evidence on success. Requires the
     Sensitivity Analysis section — its absence is itself a
@@ -3649,6 +3666,19 @@ def validate_lp_optimality(problem, parsed, raw, tol=0.01):
         raise ValueError(
             "LP optimality check: dual prices missing for some "
             f"constraints (have {sorted(duals)}, need 1..{ncons})")
+    # Recomputed reduced costs from the REQUEST's objective and
+    # the print's dual prices (see docstring): trusting the
+    # printed reduced costs lets a wrong request objective pass
+    # (request (20000, 100000) on the A-B print: printed rc
+    # 0,0, recomputed [-30000, 60000] — not dual-feasible).
+    # This runs AFTER the dual-completeness check above: a
+    # missing dual must raise ValueError, not KeyError.
+    rc_recomputed = {}
+    for j, name in enumerate(problem.var_names):
+        rc_recomputed[name] = (
+            problem.objective[j]
+            - sum(con.coeffs[j] * duals[i + 1]
+                  for i, con in enumerate(problem.constraints)))
     variables = parsed.get("variables", {})
     xs = [variables.get(name, 0.0) for name in problem.var_names]
     z = parsed.get("objective_value")
@@ -3694,9 +3724,7 @@ def validate_lp_optimality(problem, parsed, raw, tol=0.01):
     # it, so neither the sign nor the product is enforced there).
     bound_active = False
     for j, name in enumerate(problem.var_names):
-        rc = rcs.get(name)
-        if rc is None:
-            continue
+        rc = rc_recomputed[name]
         hi = problem.upper_bounds[j] if problem.upper_bounds else \
             "infinity"
         at_ub = hi != "infinity" and abs(xs[j] - float(hi)) <= tol
@@ -3731,7 +3759,8 @@ def validate_lp_optimality(problem, parsed, raw, tol=0.01):
     if errors:
         raise ValueError("LP optimality check failed: "
                          + "; ".join(errors))
-    return {"dual_prices": duals, "reduced_costs": rcs,
+    return {"dual_prices": duals, "reduced_costs": rc_recomputed,
+            "reduced_costs_printed": rcs,
             "dual_objective": strong_duality,
             "bound_dual_active": bound_active}
 
