@@ -39,6 +39,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -547,6 +548,162 @@ class TestProbeLogFlush(unittest.TestCase):
     def test_log_flushes(self):
         import inspect
         self.assertIn("flush=True", inspect.getsource(C.log))
+
+
+class _RecordingThread:
+    """threading.Thread stand-in: records targets, never runs them."""
+    started = []
+
+    def __init__(self, target=None, name=None, daemon=None, **kw):
+        self._target, self.name = target, name
+
+    def start(self):
+        _RecordingThread.started.append(self.name)
+
+
+class TestE3LauncherNoPrinterWarmup(unittest.TestCase):
+    """Opus B: the E3 launcher must not run a printer warm-up of its
+    own. Its worker prints, and the visible fallback uses its own
+    workdir, so a launcher warm-up only raced the worker's setup for
+    the same (printer, txt path)."""
+
+    def _threads_for(self, strategy):
+        _RecordingThread.started = []
+        tmp = tempfile.mkdtemp()
+        with mock.patch.object(dmod, "is_windows", return_value=True), \
+                mock.patch.object(dmod.threading, "Thread",
+                                  _RecordingThread):
+            drv = ts.SilentToraDriver(tora_path=None, workdir=tmp,
+                                      strategy=strategy)
+        key = (drv.driver.printer_name, os.path.join(tmp, "tora-out.txt"))
+        flight = dmod._PRINTER_SETUP_FLIGHTS.pop(key, None)
+        return list(_RecordingThread.started), flight, drv
+
+    def test_e3_launcher_starts_no_warmup(self):
+        started, flight, drv = self._threads_for("e3")
+        self.assertNotIn("tora-warmup", started)
+        self.assertIsNone(flight, "E3 launcher must register no flight")
+        self.assertFalse(drv.driver.warm_printer)
+
+    def test_e2_and_worker_still_warm_up(self):
+        for strategy in ("e2", "e3-worker"):
+            started, flight, drv = self._threads_for(strategy)
+            self.assertIn("tora-warmup", started, strategy)
+            self.assertIsNotNone(flight, strategy)
+            self.assertTrue(drv.driver.warm_printer, strategy)
+
+
+class TestNoFlightRunsSetupNow(unittest.TestCase):
+    """B1: with no warm-up flight for the key, _setup_file_printer runs
+    the setup at once. It used to create an event nobody would set and
+    wait 60 s on it (every visible fallback paid that)."""
+
+    def test_no_flight_calls_sync_without_waiting(self):
+        tmp = tempfile.mkdtemp()
+        drv = dmod.ToraDriver(tora_path=None, workdir=tmp,
+                              log=lambda *a: None,
+                              warm_ui_automation=False,
+                              warm_printer=False)
+        key = (drv.printer_name, os.path.join(tmp, "tora-out.txt"))
+        dmod._PRINTER_SETUP_FLIGHTS.pop(key, None)
+        dmod._PRINTER_READY_CACHE.pop(key, None)
+        calls = []
+        with mock.patch.object(drv, "_setup_file_printer_sync",
+                               side_effect=lambda **kw: calls.append(kw)
+                               or "x"), \
+                mock.patch.object(dmod.threading.Event, "wait",
+                                  side_effect=AssertionError(
+                                      "must not wait")):
+            t0 = time.monotonic()
+            self.assertEqual(drv._setup_file_printer(), "x")
+            dt = time.monotonic() - t0
+        self.assertEqual(calls, [{}], "sync must run once, foreground")
+        self.assertNotIn(key, dmod._PRINTER_SETUP_FLIGHTS,
+                         "no orphan flight may be registered")
+        self.assertLess(dt, 1.0)
+
+
+class _FakeSetupProc:
+    def __init__(self):
+        self.pid = 777
+        self.killed = False
+
+    def poll(self):
+        return 0 if self.killed else None
+
+    def kill(self):
+        self.killed = True
+
+
+class TestCancelPrinterSetup(unittest.TestCase):
+    """B2: a setup still running when the solve ends is killed, and a
+    warm-up that has not started PowerShell yet never starts it."""
+
+    def _driver(self):
+        return dmod.ToraDriver(tora_path=None,
+                               workdir=tempfile.mkdtemp(),
+                               log=lambda *a: None,
+                               warm_ui_automation=False,
+                               warm_printer=False)
+
+    def test_cancel_kills_in_flight_setup(self):
+        drv = self._driver()
+        proc = _FakeSetupProc()
+        drv._setup_proc = proc
+        drv.cancel_printer_setup()
+        self.assertTrue(proc.killed)
+        self.assertTrue(drv._setup_cancelled)
+
+    def test_cancel_never_raises(self):
+        drv = self._driver()
+        drv._setup_proc = mock.Mock(poll=mock.Mock(return_value=None),
+                                    kill=mock.Mock(side_effect=OSError))
+        drv.cancel_printer_setup()  # must not raise
+
+    def test_warmup_after_cancel_spawns_no_powershell(self):
+        drv = self._driver()
+        drv.cancel_printer_setup()
+        with mock.patch.object(dmod.subprocess, "Popen",
+                               side_effect=AssertionError(
+                                   "PowerShell must not start")):
+            with self.assertRaises(dmod.ToraGuiStepError):
+                drv._setup_file_printer_sync(from_warmup=True)
+
+    def test_foreground_setup_not_blocked_by_cancel(self):
+        drv = self._driver()
+        drv.cancel_printer_setup()
+        spawned = []
+
+        def _fake_popen(cmd, **kw):
+            spawned.append(cmd)
+            raise FileNotFoundError("no powershell in this test")
+
+        with mock.patch.object(dmod.subprocess, "Popen", _fake_popen):
+            with self.assertRaises(FileNotFoundError):
+                drv._setup_file_printer_sync()
+        self.assertEqual(len(spawned), 1, "foreground setup must run")
+
+    def test_restore_calls_cancel_first(self):
+        drv = self._driver()
+        order = []
+        with mock.patch.object(drv, "cancel_printer_setup",
+                               side_effect=lambda: order.append("cancel")), \
+                mock.patch.object(dmod, "is_windows",
+                                  side_effect=lambda: order.append(
+                                      "is_windows") or False):
+            drv.restore_default_printer()
+        self.assertEqual(order[0], "cancel")
+
+    def test_restore_cancels_even_when_restore_disabled(self):
+        drv = self._driver()
+        called = []
+        with mock.patch.dict(os.environ,
+                             {"TORA_RESTORE_DEFAULT_PRINTER": "0"}), \
+                mock.patch.object(dmod, "is_windows", return_value=True), \
+                mock.patch.object(drv, "cancel_printer_setup",
+                                  side_effect=lambda: called.append(1)):
+            drv.restore_default_printer()
+        self.assertEqual(called, [1])
 
 
 if __name__ == "__main__":
