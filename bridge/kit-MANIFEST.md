@@ -1,4 +1,98 @@
-# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~06:15 WIB)
+# TORA laptop test kit — MANIFEST (rebuild 2026-12-04 ~08:42 WIB)
+
+File: `tora-laptop-test-kit.zip`
+- sha256: `718b06a6dacbe47781947c5e6bfd9d8f8eeb6bdbd37e5464182ad3a5bde687d1`
+- Size: 8,817,514 bytes
+- Files: 124 (previous kit: 124 files, 8,810,449 bytes, sha256
+  `64466fcf00f207b3277d0ff37050b8b508963b08f912cf5200b22d0d34dc4325`)
+- Uploaded to the PRIVATE proof repo: `kits/tora-laptop-test-kit.zip`
+  in KuroriShizuri/tora-e2e-proof (never the public repo — the kit
+  contains TORA binaries, commercial Pearson software).
+  Upload blob SHA: `02a9fb9c1ffeb8b2b438e14ebcebfbf3d1eaa0c6`
+  (== `git hash-object` lokal, verified via Contents API).
+
+## What changed vs the previous kit (2026-12-04 ~06:15 WIB)
+
+The **laptop fix, public HEAD `9beb4f5a…`** (12 files pushed) —
+the exact code that passed on the laptop (LP + 7 modules silent
+and visible, MCP 11/11). 8 bridge files changed inside the kit
+(old → new blob): `bridge/tora_silent.py` `96179fba…` →
+`850176a5…` (Option2 silent dicari lewat caption VB6, tahan
+display scaling), `bridge/tora_driver.py` `a85e3786…` →
+`3472926b…` (menu visible via HMENU, Add-Printer idempoten +
+printer default dipulihkan), `bridge/tora_cli.py` `a05241df…` →
+`7852b402…` (perintah baru `diagnose`, status laporkan
+`ocx_registered` / `needs_setup`), `bridge/tora_mcp_server.py`
+`ef4c8998…` → `caaa2bb8…`, `bridge/test_case17_fix.py`
+`2f046ecc…` → `f6644d75…`, `bridge/test_win32_attribution.py`
+`71360f2c…` → `3b5854c5…`, `bridge/SHA-MANIFEST.json`
+`536af869…` → `a1bb662c…`, `bridge/SHA-MANIFEST-PUBLIC.json`
+`d4ec8626…` → `b4b417bf…`. All other public bridge files are
+byte-identical to the previous kit; all kit-only extras unchanged
+(`setup-windows.ps1` still `9c05d01e…`, `cab-extracted` fallback
+at line 63; `BRIDGE-TEST.md`, `README.md`, `TEST-EVIDENCE.md`,
+`diag_tora.py`, `test-template.txt`, probes, `test_windows.py`,
+`configs/`, `experiments/`, `test-fixtures/`). Vendor files under
+`target/` untouched (tora.exe 2006 sha256 `9a6e4f75…0881fe` +
+2002 sha256 `657b2223…187a5`, byte-identical).
+
+`CARA-JALANKAN-DI-LAPTOP.txt` rewritten: the "what's new" paragraph
+now names the laptop fix + public HEAD `9beb4f5a` (was: freeze
+v6r8r3); the rest (silent default, setup, baseline, CLI solve)
+unchanged.
+
+NOTE: this `kit-MANIFEST.md` update is deliberately NOT pushed to
+the public repo and NO `SHA-MANIFEST` was regenerated — the public
+repo is currently consistent with its manifest pinning this file's
+previous blob `2c47a156…`; the manifest update rides along with
+the next public push. The `gh-proof/bridge/` copy was one
+generation behind (2026-12-02 version, blob `145bc617…`) and is
+now synced to this version too.
+
+## Verification (from the extracted zip, Linux)
+
+- `python3 bridge/test_tora_problem.py` — ALL TESTS PASSED.
+- `venv/bin/python -m pytest bridge -q` from the extract —
+  **321 passed, 16 skipped in 16.29s** (same numbers as the
+  previous kit and the S3 sim).
+- Extracted tora.exe hashes: 2006
+  `9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`,
+  2002
+  `657b22231f0e4b95fcba5edda6e581c960d9bb22eb1de8a4a5939956c62187a5`.
+- Extracted key blobs (== pushed blobs): `bridge/tora_silent.py`
+  `850176a586d088a7eebe8cc944deee3bcc56be28`,
+  `bridge/tora_driver.py`
+  `3472926bc8666401e21f505527f63624f53557f8`,
+  `bridge/tora_cli.py`
+  `7852b402c7219b6c92cd61e935c595c064a34cc0`,
+  `bridge/tora_mcp_server.py`
+  `caaa2bb88557b53f6d3ec458bf6e3d4dfa4c5228`,
+  `bridge/SHA-MANIFEST-PUBLIC.json`
+  `b4b417bf0d826805f7ee2a62445bdafaca83f80d`,
+  `bridge/SHA-MANIFEST.json`
+  `a1bb662c6f92841eb044558793d671b2585fb150`.
+  `skills/tora/SKILL.md` blob `59117aed327c641b73d3cad29d63e475e6265f51`
+  verified from `public-root/skills/tora/SKILL.md` (== pushed blob);
+  it is NOT shipped inside the zip, same as the old kit (the kit
+  ships `bridge/` + `target/` + the CARA file only).
+- `setup-windows.ps1` present in the zip, `cab-extracted`
+  fallback at line 63. `CARA-JALANKAN-DI-LAPTOP.txt` present and
+  current.
+
+Staging used for the rebuild: `/tmp/kit-rebuild4/staging`
+(extract of the previous kit + refreshed files; build script
+`kit-build4.py`, adapted from `kit-build3.py`: writes
+`tora-laptop-test-kit-NEW.zip` first, updated blob checks);
+verification extract: `/tmp/kit-verify4`.
+
+## GitHub Actions smoke test (kit itself, fork akunlombadata)
+
+NOT run for this rebuild — parent runs it after the fork sync
+(same workflow `tora-kit-smoke.yml` as the previous kit).
+
+---
+
+## Previous kit (rebuild 2026-12-04 ~06:15 WIB)
 
 File: `tora-laptop-test-kit.zip`
 - sha256: `64466fcf00f207b3277d0ff37050b8b508963b08f912cf5200b22d0d34dc4325`
