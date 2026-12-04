@@ -157,6 +157,11 @@ def _solve(path: str, module: str | None, solve_mode: str,
                                     submodule=submodule, from_node=from_node,
                                     to_node=to_node)
     finally:
+        if inner is not None:
+            try:
+                inner.restore_default_printer()
+            except Exception:
+                pass
         if inner is not None and printer_name is not None:
             try:
                 inner.remove_file_printer()
