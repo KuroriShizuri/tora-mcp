@@ -1,6 +1,6 @@
 {
   "files": {
-    "bridge/SHA-MANIFEST.json": "6eda8de946ea816cd3c87b2c3cf88f163f0957fe",
+    "bridge/SHA-MANIFEST.json": "a8b517ca939fef3fcc6f079cf7be78434a240ccd",
     "bridge/gen_sha_manifest.py": "9c087a5170908c3de3ba13b83ed7a391b559ff06",
     "bridge/kit-MANIFEST.md": "7be724aeca0c0b8a3f06a0cb955d3e41eb610c6d",
     "bridge/probe_ip_solve.py": "0378786592c900cf9f4501fea131cd927e3371a1",
@@ -30,7 +30,7 @@
     "bridge/probe_speed_profile.py": "d165f0b319052f4b2bbf82bd3b0b3e3a44a096c7",
     "bridge/probe_speed_trace.py": "f1c9372b357529530c828cde1aa81f171243db1e",
     "bridge/probe_steal_positive_control.py": "da6dc6e8060cddc5f536b8d2809b216094fa5410",
-    "bridge/test_bridge.py": "e97d656fc118c38b980887b7c591c2657830ef13",
+    "bridge/test_bridge.py": "845f4b68eb47a4c2b8eef4519d5c30201983286d",
     "bridge/test_case17_fix.py": "f6644d75e0c3fbb5a38e3fd908673dbd5df78569",
     "bridge/test_case17_fix2.py": "5c4499860c59360dd35a25f4723e2f13fb65aad0",
     "bridge/test_fix2.py": "4b8d65c7437ba087087a15890742896dec8f6050",
@@ -42,12 +42,12 @@
     "bridge/test_silent_holes.py": "44ac224a772b2d753c6811796df54f34e962c04d",
     "bridge/test_smoke_fix.py": "877dbb2f93db6e3fe8f1bec12a17dceac5395d27",
     "bridge/test_win32_attribution.py": "3b5854c5c91f0b206b3619b34b5aead70312aca3",
-    "bridge/tora_cli.py": "7852b402c7219b6c92cd61e935c595c064a34cc0",
+    "bridge/tora_cli.py": "4bc51691f6b1536178d2e4fff470f0389d0b629b",
     "bridge/tora_driver.py": "3472926bc8666401e21f505527f63624f53557f8",
-    "bridge/tora_mcp_server.py": "caaa2bb88557b53f6d3ec458bf6e3d4dfa4c5228",
+    "bridge/tora_mcp_server.py": "1e657e9d4c2880e01dc3882678007891ee42fd65",
     "bridge/tora_silent.py": "850176a586d088a7eebe8cc944deee3bcc56be28",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T03:05:59Z",
+  "generated": "2026-12-04T03:35:30Z",
   "note": "Public manifest (Opus #12 \u00a74): pins exactly the 45 bridge files pushed to the public repo (OPUS-PAKET-12.md \u00a76). Verify in the public repo with: python bridge/verify_code_sha.py --manifest bridge/SHA-MANIFEST-PUBLIC.json --allow-extra. Regenerate AFTER bridge/SHA-MANIFEST.json -- this manifest pins its blob. Never hand-edit."
 }
