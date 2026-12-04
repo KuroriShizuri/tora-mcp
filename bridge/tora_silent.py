@@ -660,6 +660,116 @@ def _descendants_raw(w32, parent):
     return out
 
 
+def _option_buttons_raw(w32, main_hwnd):
+    """Unique ThunderRT6OptionButton descendants of the form.
+
+    Returns [dict(hwnd, rel_top, rel_left, text, visible, enabled,
+    parent_class, order)] in enumeration (creation/z) order, each
+    hwnd once. Never raises.
+    """
+    import ctypes
+    user32 = w32["user32"]
+    RECT = w32["RECT"]
+    out = []
+    seen = set()
+    try:
+        form_rect = _w32_rect(user32, RECT, main_hwnd)
+        if not form_rect:
+            return out
+        for (ch, cls, txt) in _descendants_raw(w32, main_hwnd):
+            if cls != "ThunderRT6OptionButton" or ch in seen:
+                continue
+            seen.add(ch)
+            r = _w32_rect(user32, RECT, ch)
+            if not r:
+                continue
+            try:
+                parent = user32.GetParent(ch)
+                pcls = _w32_class(user32, parent) if parent else ""
+            except Exception:
+                pcls = ""
+            try:
+                vis = bool(user32.IsWindowVisible(ch))
+                ena = bool(user32.IsWindowEnabled(ch))
+            except Exception:
+                vis = ena = False
+            out.append({
+                "hwnd": ch, "rel_top": r[1] - form_rect[1],
+                "rel_left": r[0] - form_rect[0], "text": txt or "",
+                "visible": vis, "enabled": ena, "parent_class": pcls,
+                "order": len(out)})
+    except Exception:
+        pass
+    return out
+
+
+def _dpi_scale(w32):
+    """Display scale factor (1.0 at 96 DPI, 1.25 at 120 DPI). Never raises."""
+    try:
+        user32 = w32["user32"]
+        fn = getattr(user32, "GetDpiForSystem", None)
+        if fn is not None:
+            dpi = int(fn())
+            if dpi >= 48:
+                return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def _pick_option2_raw(w32, main_hwnd):
+    """Choose the 'Select Existing File' radio (Option2).
+
+    The reference geometry (relative top 262 px, tolerance 20 px)
+    was measured at 100% display scaling, so both numbers are
+    multiplied by the display scale factor. When nothing matches
+    the scaled window, the candidates are still reported so a
+    failure names every radio that WAS on the form instead of
+    'candidate_seen=False'.
+
+    Returns (hwnd | None, diag: str). Never raises.
+    """
+    scale = _dpi_scale(w32)
+    opts = _option_buttons_raw(w32, main_hwnd)
+    listing = "; ".join(
+        f"{o['hwnd']:#x} top={o['rel_top']} left={o['rel_left']} "
+        f"text={o['text']!r} vis={int(o['visible'])} "
+        f"ena={int(o['enabled'])} parent={o['parent_class']}"
+        for o in opts) or "none"
+    diag = (f"scale={scale:.2f}, {len(opts)} option button(s): "
+            f"{listing}")
+    best = None
+    # 1) Caption first: DPI-independent. The VB6 caption of the
+    # radio is literally 'Option2' (UIA name 'Option2'); some builds
+    # expose 'Read Exisiting file' instead. Only visible+enabled
+    # buttons count; ties go to the one nearest the 100%-scale
+    # reference position.
+    def _norm(s):
+        return re.sub(r"[&\s]", "", s or "").lower()
+
+    for wanted in ("option2", "readexisitingfile", "readexistingfile"):
+        cands = [o for o in opts
+                 if _norm(o["text"]) == wanted
+                 and o["visible"] and o["enabled"]]
+        if cands:
+            cands.sort(key=lambda o: abs(o["rel_top"] - 262 * scale))
+            return cands[0]["hwnd"], diag + f" [picked by caption {wanted!r}]"
+    # 2) Geometry fallback (reference measured at 100% scaling).
+    for scale_try in (scale, 1.0):
+        want = 262 * scale_try
+        tol = 20 * max(scale_try, 1.0)
+        for o in opts:
+            dist = abs(o["rel_top"] - want)
+            if dist <= tol and (best is None or dist < best[0]):
+                best = (dist, o["hwnd"])
+        if best is not None:
+            break
+    if best is None:
+        return None, "no option button near relative top " \
+                     f"{262 * scale:.0f} ({diag})"
+    return best[1], diag
+
+
 def _find_top_raw(w32, pid, title_re=None, class_name=None, title=None):
     pat = re.compile(title_re) if title_re else None
     for hwnd, text, cls in _enum_top_raw(w32, pid):
@@ -4174,30 +4284,12 @@ class SilentToraDriver:
             if not form_rect:
                 self._option2_diag = "no form rect"
                 return None
-            best = None
-            n_opt = 0
-            nearest = None
-            for (ch, cls, _t) in _descendants_raw(w32, main_hwnd):
-                if cls != "ThunderRT6OptionButton":
-                    continue
-                n_opt += 1
-                r = _w32_rect(user32, RECT, ch)
-                if not r:
-                    continue
-                rel_top = r[1] - form_rect[1]
-                dist = abs(rel_top - 262)
-                if nearest is None or dist < nearest:
-                    nearest = dist
-                if dist <= 20 and (best is None or dist < best[0]):
-                    best = (dist, ch)
+            best, diag = _pick_option2_raw(w32, main_hwnd)
             if best is None:
-                self._option2_diag = (
-                    f"no option button near relative top 262 "
-                    f"(saw {n_opt} option buttons, nearest "
-                    f"rel-top dist {nearest})")
+                self._option2_diag = diag
                 self._log("raw Option2 lookup: " + self._option2_diag)
                 return None
-            target = best[1]
+            target = best
             user32.PostMessageW(target, BM_CLICK, 0, 0)
             self._log(f"raw Option2 BM_CLICK hwnd={target:#x}")
             return target
@@ -5457,19 +5549,10 @@ class SilentToraDriver:
             if not form_rect:
                 time.sleep(0.1)
                 continue
-            best = None
-            for (ch, cls, _t) in _descendants_raw(w32, main_hwnd):
-                if cls != "ThunderRT6OptionButton":
-                    continue
-                r = _w32_rect(user32, RECT, ch)
-                if not r:
-                    continue
-                dist = abs((r[1] - form_rect[1]) - 262)
-                if dist <= 20 and (best is None or dist < best[0]):
-                    best = (dist, ch)
+            best, self._option2_diag = _pick_option2_raw(w32, main_hwnd)
             if best is not None:
                 saw_candidate = True
-                cand = best[1]
+                cand = best
                 try:
                     if user32.IsWindowEnabled(cand):
                         saw_enabled = True
