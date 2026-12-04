@@ -138,6 +138,6 @@
     "bridge/tora_silent.py": "850176a586d088a7eebe8cc944deee3bcc56be28",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T01:18:20Z",
+  "generated": "2026-12-04T03:05:59Z",
   "note": "Pinned bridge blobs for the Opus #11 \u00a7B-1 per-run SHA evidence. Regenerate with gen_sha_manifest.py after any bridge edit; never hand-edit."
 }
