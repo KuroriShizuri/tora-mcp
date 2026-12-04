@@ -77,6 +77,47 @@ def _parse_constraints(spec: str) -> list[dict]:
     return out
 
 
+_SUPPORTED_TORA_SHA256 = (
+    "9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe")
+
+
+def _missing_ocx() -> list[str]:
+    """Names of the VB6 controls TORA needs that are not registered.
+
+    Checks the 32-bit registry view (TORA is a 32-bit VB6 app).
+    Returns [] when all three are registered, and also when the
+    check itself cannot run (non-Windows), so it never blocks.
+    """
+    if not is_windows():
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    needed = {
+        "COMDLG32.OCX": ("MSComDlg.CommonDialog.1",
+                         "MSComDlg.CommonDialog"),
+        "MSFLXGRD.OCX": ("MSFlexGridLib.MSFlexGrid.1",
+                         "MSFlexGridLib.MSFlexGrid"),
+        "DBGRID32.OCX": ("MSDBGrid.DBGrid.1", "MSDBGrid.DBGrid"),
+    }
+    missing = []
+    for ocx, progids in needed.items():
+        found = False
+        for pid in progids:
+            try:
+                winreg.CloseKey(winreg.OpenKey(
+                    winreg.HKEY_CLASSES_ROOT, pid, 0,
+                    winreg.KEY_READ | winreg.KEY_WOW64_32KEY))
+                found = True
+                break
+            except OSError:
+                continue
+        if not found:
+            missing.append(ocx)
+    return missing
+
+
 def cmd_status(args) -> int:
     tora = find_tora(args.tora_path)
     try:
@@ -84,18 +125,135 @@ def cmd_status(args) -> int:
         py_ok = True
     except ImportError:
         py_ok = False
-    return _emit({
+    missing = _missing_ocx() if tora else []
+    if not (is_windows() and tora and py_ok):
+        driver = "unavailable_here"
+    elif missing:
+        driver = "needs_setup"
+    else:
+        driver = "ready"
+    result = {
         "status": "ok",
         "platform": sys.platform,
         "windows": is_windows(),
         "tora_path": tora,
         "tora_found": bool(tora),
         "pywinauto_installed": py_ok,
-        "driver": "ready" if (is_windows() and tora and py_ok) else "unavailable_here",
+        "ocx_registered": not missing,
+        "driver": driver,
         "default_solve": "silent",
         "silent_strategy": SILENT_STRATEGY,
         "silent_menu_mech": SILENT_MENU_MECH,
-    }, args.json)
+    }
+    if missing:
+        result["missing_ocx"] = missing
+        result["next"] = (
+            "Register the VB6 controls from an elevated (administrator) "
+            "PowerShell: " + "; ".join(
+                f'C:\\Windows\\SysWOW64\\regsvr32.exe /s "<TORA dir>\\{o}"'
+                for o in missing))
+    return _emit(result, args.json)
+
+
+def cmd_diagnose(args) -> int:
+    """Run the checks one step at a time and report PASS/FAIL for each.
+
+    Environment checks need no GUI. With --file the file is also
+    solved once (silent, then the result is judged on its status),
+    so a first-time user can attach one report to an issue.
+    """
+    import hashlib
+    import subprocess
+    steps: list[dict] = []
+
+    def record(name, ok, detail=""):
+        steps.append({"step": name, "ok": bool(ok), "detail": detail})
+
+    record("platform is Windows", is_windows(), sys.platform)
+    tora = find_tora(args.tora_path)
+    record("tora.exe found", bool(tora), tora or "set --tora-path or TORA_EXE")
+    if tora and os.path.isfile(tora):
+        try:
+            with open(tora, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            record("tora.exe is the supported 2006 build",
+                   digest == _SUPPORTED_TORA_SHA256, digest)
+        except OSError as e:
+            record("tora.exe is the supported 2006 build", False, repr(e))
+    missing = _missing_ocx() if tora else []
+    record("VB6 controls registered (32-bit)", not missing,
+           ("missing: " + ", ".join(missing)
+            + " (run regsvr32 as administrator)") if missing else "")
+    for mod in ("pywinauto", "win32gui", "mcp"):
+        try:
+            __import__(mod)
+            record(f"python module {mod}", True)
+        except ImportError as e:
+            record(f"python module {mod}", False, str(e))
+    if is_windows():
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            dpi = getattr(u, "GetDpiForSystem", lambda: 96)()
+            record("display info", True,
+                   f"system DPI {dpi} ({dpi / 96:.2f}x), primary screen "
+                   f"{u.GetSystemMetrics(0)}x{u.GetSystemMetrics(1)} "
+                   "(as seen by this process)")
+        except Exception as e:
+            record("display info", False, repr(e))
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-PrinterDriver -Name 'Generic / Text Only' "
+                 "-ErrorAction SilentlyContinue).Name; '--'; "
+                 "(Get-CimInstance Win32_Printer -Filter 'Default=TRUE')"
+                 ".Name"],
+                capture_output=True, text=True, timeout=30)
+            drv, _, dflt = r.stdout.partition("--")
+            record("printer driver 'Generic / Text Only' available",
+                   bool(drv.strip()),
+                   "it is added automatically on the first solve"
+                   if not drv.strip() else "")
+            record("current default printer", True,
+                   dflt.strip() or "none (the bridge restores it after a solve)")
+        except Exception as e:
+            record("printer query", False, repr(e))
+    if getattr(args, "file", None):
+        try:
+            res = _solve_and_return(args)
+            ok = isinstance(res, dict) and res.get("status") == "optimal"
+            detail = ("objective_value=" + str(res.get("objective_value"))
+                      if ok else str((res or {}).get("error", res))[:400])
+            record("solve " + os.path.basename(args.file), ok, detail)
+        except Exception as e:
+            record("solve " + os.path.basename(args.file), False, repr(e))
+    failed = [s for s in steps if not s["ok"]]
+    out = {"status": "ok" if not failed else "failed",
+           "steps": steps, "failed_steps": [s["step"] for s in failed]}
+    if args.json:
+        print(json.dumps(out, indent=1))
+    else:
+        for s in steps:
+            print(f"[{'PASS' if s['ok'] else 'FAIL'}] {s['step']}"
+                  + (f" -- {s['detail']}" if s["detail"] else ""))
+        print("RESULT:", "all steps passed" if not failed
+              else f"{len(failed)} step(s) failed")
+    return 0 if not failed else 1
+
+
+def _solve_and_return(args) -> dict:
+    """Solve args.file as LP via the silent driver and return the dict."""
+    driver = SilentToraDriver(
+        tora_path=args.tora_path, workdir=args.workdir,
+        strategy=SILENT_STRATEGY, menu_mech=SILENT_MENU_MECH)
+    try:
+        return driver.solve(os.path.abspath(args.file),
+                            module="Linear Programming", solve_mode="lp")
+    finally:
+        try:
+            driver.driver.restore_default_printer()
+        except Exception:
+            pass
 
 
 def cmd_modules(args) -> int:
@@ -163,10 +321,18 @@ def _solve_file(args, module, solve_mode, submodule=None,
                 tora_path=args.tora_path, workdir=args.workdir,
                 strategy=getattr(args, "strategy", SILENT_STRATEGY),
                 menu_mech=getattr(args, "menu_mech", SILENT_MENU_MECH))
-            result = driver.solve(
-                os.path.abspath(args.file),
-                module=module or "Linear Programming",
-                solve_mode=solve_mode, submodule=submodule, **kwargs)
+            try:
+                result = driver.solve(
+                    os.path.abspath(args.file),
+                    module=module or "Linear Programming",
+                    solve_mode=solve_mode, submodule=submodule, **kwargs)
+            finally:
+                # Put the user's previous default printer back (the
+                # file printer is only needed while TORA prints).
+                try:
+                    driver.driver.restore_default_printer()
+                except Exception:
+                    pass
     except (ToraError, ValueError, RuntimeError) as e:
         return _emit({"status": "error", "error": str(e)}, args.json)
     return _emit(result, args.json)
@@ -224,6 +390,15 @@ def main() -> int:
     mo = sub.add_parser("modules")
     mo.add_argument("--json", action="store_true")
     mo.add_argument("--tora-path", default=None, help="path to tora.exe")
+
+    dg = sub.add_parser("diagnose",
+                        help="run each environment check and report "
+                             "PASS/FAIL per step")
+    dg.add_argument("--json", action="store_true")
+    dg.add_argument("--tora-path", default=None, help="path to tora.exe")
+    dg.add_argument("--workdir", default=None, help="working directory")
+    dg.add_argument("--file", default=None,
+                    help="also solve this LP problem file once")
 
     w = sub.add_parser("write-lp")
     w.add_argument("--json", action="store_true")
@@ -292,6 +467,7 @@ def main() -> int:
 
     args = p.parse_args()
     fn = {"status": cmd_status, "modules": cmd_modules,
+          "diagnose": cmd_diagnose,
           "write-lp": cmd_write_lp, "solve-lp": cmd_solve_lp,
           "solve-ip": cmd_solve_ip,
           "solve-transport": cmd_solve_transport,
