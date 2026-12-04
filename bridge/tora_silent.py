@@ -7287,6 +7287,12 @@ def solve_silent(problem_path, module, solve_mode, submodule=None,
                  ip_output_option=None, ip_branch_order=None,
                  output_shot=False):
     """One-shot silent solve. See SilentToraDriver.solve."""
+    # TORA's Open dialog resolves a relative name against ITS OWN
+    # working directory, not the caller's, so a relative path with a
+    # sub-folder (bridge\test-template.txt) never matches and the
+    # dialog stays open. Always hand the driver (and the E3 worker)
+    # an absolute path.
+    problem_path = os.path.abspath(problem_path)
     driver = SilentToraDriver(tora_path=tora_path, workdir=workdir,
                               log=log, strategy=strategy,
                               user_hwnd=user_hwnd,
@@ -7294,12 +7300,21 @@ def solve_silent(problem_path, module, solve_mode, submodule=None,
                               menu_mech=menu_mech,
                               printer_name=printer_name,
                               output_shot=output_shot)
-    return driver.solve(problem_path, module=module,
-                        solve_mode=solve_mode, submodule=submodule,
-                        from_node=from_node, to_node=to_node,
-                        fallback_visible=fallback_visible,
-                        ip_output_option=ip_output_option,
-                        ip_branch_order=ip_branch_order)
+    try:
+        return driver.solve(problem_path, module=module,
+                            solve_mode=solve_mode, submodule=submodule,
+                            from_node=from_node, to_node=to_node,
+                            fallback_visible=fallback_visible,
+                            ip_output_option=ip_output_option,
+                            ip_branch_order=ip_branch_order)
+    finally:
+        # The file printer is only needed while TORA prints; put the
+        # user's default printer back on success, failure and
+        # exception alike (same pattern as tora_cli.py).
+        try:
+            driver.driver.restore_default_printer()
+        except Exception:
+            pass
 
 
 def _worker_main(args):
@@ -7347,6 +7362,10 @@ def _worker_main(args):
                 pass
         raise
 
+    # Absolute path, in case the worker is started directly (see
+    # solve_silent): TORA resolves a relative name against its own cwd.
+    ns.problem = os.path.abspath(ns.problem)
+
     def log(*a):
         print("[silent-worker]", *a, flush=True)
 
@@ -7358,16 +7377,24 @@ def _worker_main(args):
                                   menu_mech=ns.menu_mech,
                                   printer_name=ns.printer_name,
                                   output_shot=ns.output_shot)
-        parsed = driver.solve(ns.problem, module=ns.module,
-                              solve_mode=ns.solve_mode,
-                              submodule=ns.submodule,
-                              from_node=ns.from_node,
-                              to_node=ns.to_node,
-                              fallback_visible=False,
-                              ip_output_option=ns.ip_output_option,
-                              ip_branch_order=(
-                                  ns.branch_order.split(",")
-                                  if ns.branch_order else None))
+        try:
+            parsed = driver.solve(ns.problem, module=ns.module,
+                                  solve_mode=ns.solve_mode,
+                                  submodule=ns.submodule,
+                                  from_node=ns.from_node,
+                                  to_node=ns.to_node,
+                                  fallback_visible=False,
+                                  ip_output_option=ns.ip_output_option,
+                                  ip_branch_order=(
+                                      ns.branch_order.split(",")
+                                      if ns.branch_order else None))
+        finally:
+            # Restore the user's default printer before this process
+            # ends, whether the solve succeeded or raised.
+            try:
+                driver.driver.restore_default_printer()
+            except Exception:
+                pass
         # H1/H3: report the worker's tora pid so the launcher can
         # classify hook events and name the tree to kill.
         # Failure 1 + 3: the worker's step timeline lets the
