@@ -6,3 +6,7 @@ tora-output-print.txt
 *.zip
 .venv/
 bridge/experiments/*/RESULTS.json
+diagnostics/
+screenshot-*.png
+dump-*.txt
+silent-worker-result.json
