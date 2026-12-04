@@ -95,6 +95,7 @@ from tora_problem import (GameProblem, IPProblem, LPConstraint,  # noqa: E402
                           LPProblem, NetworkProblem, QueuingProblem,
                           TransportProblem)
 from tora_silent import SilentToraDriver  # noqa: E402
+from tora_cli import _missing_ocx, ocx_setup_hint  # noqa: E402
 
 mcp = MCPServer("tora")
 
@@ -568,21 +569,35 @@ def tora_status() -> dict:
         pywinauto_ok = True
     except ImportError:
         pywinauto_ok = False
-    return {"platform": sys.platform,
-            "windows": is_windows(),
-            "tora_path": tora,
-            "tora_found": bool(tora),
-            "pywinauto_installed": pywinauto_ok,
-            "workdir": _workdir(),
-            "driver": "ready" if (is_windows() and tora and pywinauto_ok)
-                      else "unavailable_here",
-            "default_solve": "silent",
-            "silent_strategy": SILENT_STRATEGY,
-            "silent_menu_mech": SILENT_MENU_MECH,
-            "notes": "GUI driving needs Windows + installed TORA + pywinauto. "
-                     "File writing works on any platform. Solves run silent "
-                     "by default (hidden desktop, 0 focus steals); pass "
-                     "silent=false for the visible driver."}
+    # Same readiness rule as `tora_cli.py status`: the three VB6
+    # controls must be registered, otherwise TORA dies with
+    # "Run-time error '339'" and the driver is not usable yet.
+    missing = _missing_ocx() if tora else []
+    if not (is_windows() and tora and pywinauto_ok):
+        driver = "unavailable_here"
+    elif missing:
+        driver = "needs_setup"
+    else:
+        driver = "ready"
+    status = {"platform": sys.platform,
+              "windows": is_windows(),
+              "tora_path": tora,
+              "tora_found": bool(tora),
+              "pywinauto_installed": pywinauto_ok,
+              "ocx_registered": not missing,
+              "workdir": _workdir(),
+              "driver": driver,
+              "default_solve": "silent",
+              "silent_strategy": SILENT_STRATEGY,
+              "silent_menu_mech": SILENT_MENU_MECH,
+              "notes": "GUI driving needs Windows + installed TORA + pywinauto. "
+                       "File writing works on any platform. Solves run silent "
+                       "by default (hidden desktop, 0 focus steals); pass "
+                       "silent=false for the visible driver."}
+    if missing:
+        status["missing_ocx"] = missing
+        status["next"] = ocx_setup_hint(missing)
+    return status
 
 
 if __name__ == "__main__":
