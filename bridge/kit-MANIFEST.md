@@ -41,13 +41,7 @@ now names the laptop fix + public HEAD `9beb4f5a` (was: freeze
 v6r8r3); the rest (silent default, setup, baseline, CLI solve)
 unchanged.
 
-NOTE: this `kit-MANIFEST.md` update is deliberately NOT pushed to
-the public repo and NO `SHA-MANIFEST` was regenerated — the public
-repo is currently consistent with its manifest pinning this file's
-previous blob `2c47a156…`; the manifest update rides along with
-the next public push. The `gh-proof/bridge/` copy was one
-generation behind (2026-12-02 version, blob `145bc617…`) and is
-now synced to this version too.
+NOTE: this `kit-MANIFEST.md` update was pushed to the public repo in commit `d26309a9…` (with `SHA-MANIFEST-PUBLIC.json` regenerated to pin it); the public repo previously pinned this file's blob `2c47a156…`. The `gh-proof/bridge/` copy was one generation behind (2026-12-02 version, blob `145bc617…`) and is now synced to this version too.
 
 ## Verification (from the extracted zip, Linux)
 
