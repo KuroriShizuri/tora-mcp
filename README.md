@@ -262,10 +262,11 @@ The MCP tools mirror the CLI: `solve_linear_programming`,
   It is a runner-timing flake, not a wrong answer — re-running
   the same solve on the same code succeeds with 0 timeouts. If
   you see it, just retry the solve.
-- **Concurrent MCP solves are still unreliable (Case 9):** the
-  hidden-desktop name is shared across calls and the printer
-  spooler is slow under concurrency, so serialize solves when
-  reliability matters.
+- **Concurrent MCP solves are forbidden (Case 9):** solves MUST
+  run one at a time, in a serial queue. The hidden-desktop name
+  is shared across calls and the printer spooler is slow under
+  concurrency, so parallel solves fail. Serial is still fast
+  (~10-20 s per solve).
 - **User-guided B&B (IP):** node choices use PostMessage to the
   grid hwnd with coordinates derived from the runtime RECT.
   Every choice must be verified by TORA state (caption, dialog,
