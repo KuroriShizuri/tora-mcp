@@ -15,7 +15,7 @@ Solve Operations Research problems with the real TORA, not a reimplementation. T
 
 - `tora.exe` is never modified. No patching, no memory injection, no edits to its calculation. Only the clicks a normal user makes, plus reading what TORA itself shows and prints.
 - No OCR anywhere. The answer is read from TORA's print file through a Generic/Text Only printer on a file port.
-- No solver replica. The parked scipy-based draft at `~/workspace/custom-connectors/custom.tora/bin/tora_mcp_server.py` is not used and must stay untouched.
+- No solver replica. The parked scipy-based draft server (kept in the private workspace, not in this repo) is not used and must stay untouched.
 - Validation fails loudly. Every solve parses TORA's print output and recomputes the answer independently (feasibility plus objective for LP and IP, supply and demand plus cost for Transport, Nash equilibrium for Game, Kruskal for MST, Bellman-Ford for Shortest, Edmonds-Karp for Flow, birth-death for Queuing). A bad answer raises an error with the failed check named. Never present a TORA answer whose validation did not pass.
 
 ## When to use
@@ -28,17 +28,17 @@ Do not use it when the user wants a fast or headless answer. TORA needs a Window
 
 ## Setup
 
-The code lives in the public repo at https://github.com/KuroriShizuri/tora-mcp (bridge and MCP only, MIT license; TORA itself is not included, bring your own licensed copy). The working copy is at `~/workspace/custom-connectors/custom.tora/bridge/`.
+The code lives in the public repo at https://github.com/KuroriShizuri/tora-mcp (bridge and MCP only, MIT license; TORA itself is not included, bring your own licensed copy). Paths in this file are relative to the repository root; the bridge code is in `bridge/`.
 
-- One-click setup on Windows, from the kit root, in an elevated PowerShell: run `.\bridge\setup-windows.ps1`. It copies the vendor files, verifies `tora.exe` is the known 2006 build by sha256 (`9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`), registers the OCX controls, installs the Python dependencies, and runs a status check. It never downloads anything and never modifies `tora.exe`.
+- One-click setup on Windows, from the repository root (the folder that holds `bridge\setup-windows.ps1`), in an elevated PowerShell: run `.\bridge\setup-windows.ps1`. It copies the vendor files, verifies `tora.exe` is the known 2006 build by sha256 (`9a6e4f75fb820d8bf63d770a9c79f4717d1fc48ffba76940fc4dafa2320881fe`), registers the OCX controls, installs the Python dependencies, and runs a status check. It never downloads anything and never modifies `tora.exe`.
 - Manual setup: Python 3.10 or newer, then `pip install mcp pywinauto`. The `mcp` package must be 2.x. The bridge imports pywinauto lazily, so file writing and the CLI still work on Linux, but solving needs Windows.
 - Environment: `TORA_EXE` is the path to `tora.exe` (default `C:\Program Files\vbTora98\tora.exe`), `TORA_WORKDIR` is the directory for generated problem files (default is the current directory).
-- MCP client configs for Claude Code CLI, Codex CLI, Pi, and OpenCode are in `~/workspace/custom-connectors/custom.tora/bridge/configs/agent-cli-configs.md`.
+- MCP client configs for Claude Code CLI, Codex CLI, Pi, and OpenCode are in `bridge/configs/agent-cli-configs.md`.
 - Check readiness first: run `python tora_cli.py status --json` from the bridge directory and read the `driver` field. It says `ready` only on Windows with TORA found, pywinauto installed, and the three VB6 controls registered. When the controls are missing it says `needs_setup` and reports `ocx_registered: false` with the missing controls listed (`missing_ocx`) and the admin `regsvr32` command to run (`next`) — registering the controls once from an elevated PowerShell fixes it. On any other platform it says `unavailable_here` and the solve tools fail honestly with `unsupported_platform` while still returning the written problem file path.
 
 ## The nine MCP tools
 
-The server is `~/workspace/custom-connectors/custom.tora/bridge/tora_mcp_server.py` (stdio, MCP 2.x). It never computes a solution itself. Every solve tool writes the problem file, runs the real TORA on Windows, parses the print output, validates the answer, and returns JSON with `status`, the answer fields, `raw_text` (TORA's print text), and `problem_file`. Solves run SILENT by default (hidden-desktop worker E3 + P2 keystrokes, 0 steals on blind runs); every solve tool takes an optional `silent` parameter (default true) — pass `silent=false` for the visible driver. The silent result also carries a `silent` evidence key (strategy, per-step methods, seconds, steal count, fallback used).
+The server is `bridge/tora_mcp_server.py` (stdio, MCP 2.x). It never computes a solution itself. Every solve tool writes the problem file, runs the real TORA on Windows, parses the print output, validates the answer, and returns JSON with `status`, the answer fields, `raw_text` (TORA's print text), and `problem_file`. Solves run SILENT by default (hidden-desktop worker E3 + P2 keystrokes, 0 steals on blind runs); every solve tool takes an optional `silent` parameter (default true) — pass `silent=false` for the visible driver. The silent result also carries a `silent` evidence key (strategy, per-step methods, seconds, steal count, fallback used).
 
 - `solve_linear_programming(title, sense, variables, objective, constraints, lower_bounds, upper_bounds, integer_flags, filename, silent)` solves an LP. Constraints are objects with `coeffs`, `sense` (`<=`, `>=`, `=`), and `rhs`. Returns `status`, `objective_value`, `variables`, `raw_text`, `problem_file`. Proven: Reddy Mikks, z = 21 at Exterior 3, Interior 1.5.
 - `solve_integer_programming(title, sense, variables, objective, constraints, lower_bounds, upper_bounds, filename, silent)` solves an IP by branch and bound (Automated B and B). Integer flags default to `y` for every variable. Returns the same shape as the LP tool. Proven: Reddy IP, z = 20 at (4, 0).
@@ -51,11 +51,11 @@ The server is `~/workspace/custom-connectors/custom.tora/bridge/tora_mcp_server.
 - `list_modules()` returns the six modules with their driver status and notes.
 - `tora_status()` returns platform, `tora_path`, `tora_found`, `pywinauto_installed`, `ocx_registered`, `workdir`, `driver`, and the silent default (`default_solve`, `silent_strategy`, `silent_menu_mech`). `driver` follows `tora_cli.py status`: `ready`, `needs_setup` when a VB6 control is not registered (then `ocx_registered` is false and `missing_ocx` and `next` carry the missing controls and the admin `regsvr32` command), or `unavailable_here`.
 
-In a clean clone of the public repo the suite reports 321 passed, 16 skipped (pytest bridge -q on Linux, 14.26 s): the 16 skipped are TestWin32RealSmoke.test_win32_smoke_real_dlls (Windows-only: calls the real _win32()) and 4 MCP server tests in test_bridge.py (TestMcpServer, TestMcpSilentSwitch -- skipped unless bridge/../venv/bin/python exists, and the venv is local-only); and 11 tests that read fixture files outside the repo (6 in test_fix2.py from gh-proof-run/ v3 run artifacts, 1 in test_case17_fix.py from gh-proof/.github/workflows, 4 in test_min_ip_echo.py from gh-proof-run/ live prints) -- skipped in a clean public clone, they pass in the private workspace. The local workspace suite passes 339 tests (1 skipped) -- it also runs the local-only test_gate_v6_record.py (3 tests) and has the venv and gh-proof-run/ fixtures.
+In a clean clone of the public repo the suite reports 321 passed, 16 skipped (pytest bridge -q on Linux, 14.26 s): the 16 skipped are TestWin32RealSmoke.test_win32_smoke_real_dlls (Windows-only: calls the real _win32()) and 4 MCP server tests in test_bridge.py (TestMcpServer, TestMcpSilentSwitch -- skipped unless bridge/../venv/bin/python exists, and the venv is local-only); and 11 tests that read fixture files outside the repo (6 in test_fix2.py from v3 run artifacts, 1 in test_case17_fix.py from the proof repo's workflow files, 4 in test_min_ip_echo.py from live prints; these fixtures are in the private proof workspace, not in this repo) -- skipped in a clean public clone, they pass in the private workspace. The local workspace suite passes 339 tests (1 skipped) -- it also runs the local-only test_gate_v6_record.py (3 tests) and has the venv and the proof-run fixtures.
 
 ## The CLI
 
-`~/workspace/custom-connectors/custom.tora/bridge/tora_cli.py` wraps the same driver for Bash use. All solve commands accept `--file` and `--json`, run silent by default (hidden desktop, 0 steals on blind runs), and take `--visible` for the visible driver plus debug `--strategy` (default `e3`) and `--menu-mech` (default `p2`). On non-Windows they fail honestly with `unsupported_platform` and print the problem file path.
+`bridge/tora_cli.py` wraps the same driver for Bash use. All solve commands accept `--file` and `--json`, run silent by default (hidden desktop, 0 steals on blind runs), and take `--visible` for the visible driver plus debug `--strategy` (default `e3`) and `--menu-mech` (default `p2`). On non-Windows they fail honestly with `unsupported_platform` and print the problem file path.
 
 - `python tora_cli.py status --json` checks driver readiness.
 - `python tora_cli.py diagnose [--file problem.txt] [--json]` runs one environment check at a time and prints PASS/FAIL per step: Windows, `tora.exe` found and its SHA-256 (must be the supported 2006 build), VB6 controls registered, Python modules (`pywinauto`, `win32gui`, `mcp`), display scale, printer driver, current default printer, and with `--file` one real LP solve. Attach its output when reporting a problem. On the laptop all 10 environment steps PASS (11 with `--file`, which adds one solve).
@@ -71,7 +71,7 @@ In a clean clone of the public repo the suite reports 321 passed, 16 skipped (py
 
 ## The Python driver
 
-`~/workspace/custom-connectors/custom.tora/bridge/tora_driver.py` holds `ToraDriver` and the `MODULES` list. `~/workspace/custom-connectors/custom.tora/bridge/tora_problem.py` holds the problem classes. The pattern is always the same: build the problem object, write it with `driver.write_problem(problem, filename)`, then solve it with `driver.solve_lp_file(path, module=..., solve_mode=...)`. Close the driver in a finally block.
+`bridge/tora_driver.py` holds `ToraDriver` and the `MODULES` list. `bridge/tora_problem.py` holds the problem classes. The pattern is always the same: build the problem object, write it with `driver.write_problem(problem, filename)`, then solve it with `driver.solve_lp_file(path, module=..., solve_mode=...)`. Close the driver in a finally block.
 
 Reddy Mikks LP, the canonical example:
 
@@ -136,7 +136,7 @@ Type map, from the reverse engineering:
 
 Per-type layout:
 
-- LP: 8 header lines. L5 is the title, L6 is nvars, L7 is ncons, L8 is the sense (`Maximize` or `Minimize`). Data is (ncons + 5) grid rows by (nvars + 2) fields: variable names, objective coefficients, one row per constraint (coefficients, sense, rhs), lower bounds, upper bounds, integer flags. Total lines are 8 + (ncons + 5) * (nvars + 2). Reddy Mikks (2 vars, 4 constraints) is 44 lines. The shipped template is `~/workspace/custom-connectors/custom.tora/bridge/test-template.txt`.
+- LP: 8 header lines. L5 is the title, L6 is nvars, L7 is ncons, L8 is the sense (`Maximize` or `Minimize`). Data is (ncons + 5) grid rows by (nvars + 2) fields: variable names, objective coefficients, one row per constraint (coefficients, sense, rhs), lower bounds, upper bounds, integer flags. Total lines are 8 + (ncons + 5) * (nvars + 2). Reddy Mikks (2 vars, 4 constraints) is 44 lines. The shipped template is `bridge/test-template.txt`.
 - IP: same as LP plus one extra data row, the unrestr'd flags, between the upper bounds and the integer flags. Total lines are 8 + (ncons + 6) * (nvars + 2).
 - Transport: 7 header lines, no L8. L6 is the number of sources, L7 is the number of destinations. Data is (sources + 2) rows by (destinations + 2) fields: destination names, one row per source (source name, costs, supply), then demands plus the total supply. Total lines are 7 + (sources + 2) * (destinations + 2). Only balanced problems are supported.
 - Game: 7 header lines, no L8. L6 is Player A strategies (rows), L7 is Player B strategies (columns). Data is m by n payoffs, row-major. Total lines are 7 + m * n.
@@ -158,7 +158,7 @@ Confirmed by two runs on 2026-12-02, on the same AMDK transportation problem (3 
 
 - Use a small Big-M just above the largest real cost in the problem. M = 10,000 is CONFIRMED working when the largest real cost is 7,333, about 1.4 times the max real cost.
 - M = 1,000,000 is KNOWN BAD. Round 1, run 46787284464, used it on the forbidden cells and TORA printed objective value 0.000 with all allocations zero and a scrambled basis (one destination row repeated six times). The driver's `validate_transport` caught it in the run, so no wrong answer was passed off. The input file was proven correct, so the failure is a solver-side reaction to the Big-M value, not a file or driver error.
-- Round 2, run 46788079624, used M = 10,000 and solved correctly: objective 1,631,128.000, matching the journal's Rp1,631,128, with allocations matching Table 3.2 exactly (KL sends TB 100, TS 450, TC 272, TM 90, CM 65, D 316; KA sends SJ 1205, SM 450, TK 255, D 2854; MA sends SW 705, TA 457, D 3056). Evidence: `~/workspace/custom-connectors/custom.tora/gh-proof-run/risop2/experiments/risop-transport2/RESULTS.json` (`objective_matches_journal: true`, `allocations_check.match: true`).
+- Round 2, run 46788079624, used M = 10,000 and solved correctly: objective 1,631,128.000, matching the journal's Rp1,631,128, with allocations matching Table 3.2 exactly (KL sends TB 100, TS 450, TC 272, TM 90, CM 65, D 316; KA sends SJ 1205, SM 450, TK 255, D 2854; MA sends SW 705, TA 457, D 3056). Evidence: the run's `RESULTS.json` (`objective_matches_journal: true`, `allocations_check.match: true`), kept in the private proof workspace, not in this repo.
 - Do not generalize past what was tested. 10,000 worked at a max real cost of 7,333. For a problem with a much larger max real cost, scale the Big-M to stay just above it. Never use 1,000,000.
 
 ## Limits
@@ -182,15 +182,15 @@ Confirmed by two runs on 2026-12-02, on the same AMDK transportation problem (3 
 
 - Trust a solve only when its `status` is `optimal` (or the module's equivalent) and the driver's independent validation passed in the run. The validator names the failed check when it does not pass.
 - When a solve fails, report the exact error and the step where it failed. Do not guess a corrected answer, do not re-run with a silently changed input, and do not present a partial print as a result.
-- Keep a baseline control. The Reddy Mikks file at `~/workspace/custom-connectors/custom.tora/bridge/test-template.txt` must always solve to z = 21 at Exterior 3, Interior 1.5. If the baseline fails, the environment is broken, not the problem.
+- Keep a baseline control. The Reddy Mikks file at `bridge/test-template.txt` must always solve to z = 21 at Exterior 3, Interior 1.5. If the baseline fails, the environment is broken, not the problem.
 - For a case-study answer with images: open every image and check its table against the solve result, and open the Word document in Word to check the layout, before reporting it done. Never report an image or a document as verified without opening it.
-- When testing a new problem shape on Windows, run it through the GitHub Actions proof repo first (private repo `KuroriShizuri/tora-e2e-proof`, workflows in `~/workspace/custom-connectors/custom.tora/gh-proof/.github/workflows/`), with a probe script modeled on `~/workspace/custom-connectors/custom.tora/bridge/probe_transport_driver.py`. After every bridge edit, copy the changed file into `gh-proof/bridge/` and byte-compare before pushing, or the run silently ships the old code.
+- When testing a new problem shape on Windows, run it through the GitHub Actions proof repo first (a private repo with its own workflows, not part of this repo), with a probe script modeled on `bridge/probe_transport_driver.py`. After every bridge edit, copy the changed file into the proof repo's `bridge/` folder and byte-compare before pushing, or the run silently ships the old code.
 
 ## Where to find deeper detail
 
-- `~/workspace/custom-connectors/custom.tora/bridge/README.md` is the bridge overview, setup, and verification commands.
-- `~/workspace/custom-connectors/custom.tora/bridge/BRIDGE-TEST.md` holds the Windows end-to-end test procedure and pass criteria.
-- `~/workspace/custom-connectors/custom.tora/FASE-2-DEEP.md` holds the reverse engineering: the type map, the reader and writer functions, the no-CLI proof, and the format experiments.
-- `~/workspace/custom-connectors/custom.tora/FASE-3-TRANSPORT.md`, `~/workspace/custom-connectors/custom.tora/FASE-3-INTEGER.md`, `~/workspace/custom-connectors/custom.tora/FASE-3-GAME.md`, `~/workspace/custom-connectors/custom.tora/FASE-3-QUEUING.md`, and `~/workspace/custom-connectors/custom.tora/FASE-3-NETWORK.md` hold the per-module format and GUI findings.
-- `~/workspace/custom-connectors/custom.tora/bridge/test-fixtures/` holds seven real TORA print files used by the parser tests.
-- `~/workspace/custom-connectors/custom.tora/OPUS-JAWABAN-MENU.md` is the run log: every proof run, its id, and what it proved or broke.
+- `bridge/README.md` is the bridge overview, setup, and verification commands.
+- `bridge/BRIDGE-TEST.md` holds the Windows end-to-end test procedure and pass criteria.
+- FASE-2-DEEP.md (private workspace, not in this repo) holds the reverse engineering: the type map, the reader and writer functions, the no-CLI proof, and the format experiments.
+- FASE-3-TRANSPORT.md, FASE-3-INTEGER.md, FASE-3-GAME.md, FASE-3-QUEUING.md, and FASE-3-NETWORK.md (private workspace, not in this repo) hold the per-module format and GUI findings.
+- `bridge/test-fixtures/` holds seven real TORA print files used by the parser tests.
+- OPUS-JAWABAN-MENU.md (private workspace, not in this repo) is the run log: every proof run, its id, and what it proved or broke.
