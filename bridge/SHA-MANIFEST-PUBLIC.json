@@ -1,6 +1,6 @@
 {
   "files": {
-    "bridge/SHA-MANIFEST.json": "1dfe702018a08c20a1e50345a37425fed2ef4a59",
+    "bridge/SHA-MANIFEST.json": "373b877b84bcf4ed9271a9df047bcfc3bd599f45",
     "bridge/gen_sha_manifest.py": "9c087a5170908c3de3ba13b83ed7a391b559ff06",
     "bridge/kit-MANIFEST.md": "2d3f8a2a685c8143a368f274f2731985dca6543b",
     "bridge/probe_ip_solve.py": "0378786592c900cf9f4501fea131cd927e3371a1",
@@ -39,15 +39,15 @@
     "bridge/test_probe_p3_diag.py": "e6c768370951c96e914a6c9f2f7d7a6f04683de8",
     "bridge/test_q4_dialogs.py": "aa3730b8aad1b495b58be18b22ab6656df387a18",
     "bridge/test_silent.py": "3cbcca8d1fe313d47d73d18b59483ca401212c4b",
-    "bridge/test_silent_holes.py": "44ac224a772b2d753c6811796df54f34e962c04d",
+    "bridge/test_silent_holes.py": "cb790c6fbf5193be068d4b96305e0e712e7eb243",
     "bridge/test_smoke_fix.py": "08d69a6545e8269d96c8277e9baf98f9d44c5758",
     "bridge/test_win32_attribution.py": "3b5854c5c91f0b206b3619b34b5aead70312aca3",
     "bridge/tora_cli.py": "4bc51691f6b1536178d2e4fff470f0389d0b629b",
     "bridge/tora_driver.py": "11435c4982d50f3ac5a8a9c20b46bed23c04dd86",
     "bridge/tora_mcp_server.py": "1e657e9d4c2880e01dc3882678007891ee42fd65",
-    "bridge/tora_silent.py": "c17f801ff682092777af1dbe83d01d4817960f12",
+    "bridge/tora_silent.py": "7abf813a088c65aa52ec3a62cf07b1fcaf0cd49f",
     "bridge/verify_code_sha.py": "532289cbc1648d538b25cf714c06bca4bf6d7d0c"
   },
-  "generated": "2026-12-04T10:02:10Z",
+  "generated": "2026-12-04T11:56:20Z",
   "note": "Public manifest (Opus #12 \u00a74): pins exactly the 45 bridge files pushed to the public repo (OPUS-PAKET-12.md \u00a76). Verify in the public repo with: python bridge/verify_code_sha.py --manifest bridge/SHA-MANIFEST-PUBLIC.json --allow-extra. Regenerate AFTER bridge/SHA-MANIFEST.json -- this manifest pins its blob. Never hand-edit."
 }
