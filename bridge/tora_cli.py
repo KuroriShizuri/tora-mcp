@@ -118,6 +118,18 @@ def _missing_ocx() -> list[str]:
     return missing
 
 
+def ocx_setup_hint(missing: list[str]) -> str:
+    """The admin regsvr32 command text for the missing VB6 controls.
+
+    Shared by `tora_cli.py status` and the MCP server's tora_status()
+    so both report the same `next` text.
+    """
+    return ("Register the VB6 controls from an elevated (administrator) "
+            "PowerShell: " + "; ".join(
+                f'C:\\Windows\\SysWOW64\\regsvr32.exe /s "<TORA dir>\\{o}"'
+                for o in missing))
+
+
 def cmd_status(args) -> int:
     tora = find_tora(args.tora_path)
     try:
@@ -147,11 +159,7 @@ def cmd_status(args) -> int:
     }
     if missing:
         result["missing_ocx"] = missing
-        result["next"] = (
-            "Register the VB6 controls from an elevated (administrator) "
-            "PowerShell: " + "; ".join(
-                f'C:\\Windows\\SysWOW64\\regsvr32.exe /s "<TORA dir>\\{o}"'
-                for o in missing))
+        result["next"] = ocx_setup_hint(missing)
     return _emit(result, args.json)
 
 
